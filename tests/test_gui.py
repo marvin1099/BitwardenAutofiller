@@ -93,6 +93,7 @@ def test_gui_builds_without_connecting_to_a_real_vault(tmp_path: Path) -> None:
     assert window.last_sync_label.text() == "Last successful sync: never"
     assert window.account_search_edit.placeholderText() == "Search by name or username"
     assert window.account_sort_combo.count() == 2
+    assert "current search and sort order" in window.fill_button.toolTip()
     with pytest.raises(ValueError, match="app ID"):
         window._current_app_id()
     window.app_id_edit.setText("pcprocess://steam/")
@@ -1071,11 +1072,15 @@ def test_fill_button_reports_invalid_action_sequences_without_starting_work(
     window._service = FakeVaultService(
         LoginSummary("steam-entry", "Steam Personal", "alice", ("pcprocess://steam",))
     )  # type: ignore[assignment]
-    window._loaded_app_id = "steam"
-    window._matches = (
-        LoginSummary("steam-entry", "Steam Personal", "alice", ("pcprocess://steam",)),
-    )
     window.app_id_edit.setText("steam")
+    window._accounts_loaded(
+        "steam",
+        (
+            LoginSummary(
+                "steam-entry", "Steam Personal", "alice", ("pcprocess://steam",)
+            ),
+        ),
+    )
     window.actions_edit.setText("invalid")
 
     window._start_fill_countdown()
@@ -1098,14 +1103,17 @@ def test_fill_countdown_handles_profiles_and_releases_queued_fill(
     )  # type: ignore[assignment]
     window._loaded_app_id = "steam"
     window.app_id_edit.setText("steam")
-    window._matches = (
-        LoginSummary(
-            "entry",
-            "Example",
-            "alice",
-            (
-                "pcprocess://steam?actions=14",
-                "pcprocess://steam?actions=24",
+    window._accounts_loaded(
+        "steam",
+        (
+            LoginSummary(
+                "entry",
+                "Example",
+                "alice",
+                (
+                    "pcprocess://steam?actions=14",
+                    "pcprocess://steam?actions=24",
+                ),
             ),
         ),
     )
@@ -1113,8 +1121,8 @@ def test_fill_countdown_handles_profiles_and_releases_queued_fill(
     window._start_fill_countdown()
     assert "Conflicting autofill profiles" in window.status_label.text()
 
-    window._matches = (
-        LoginSummary("entry", "Example", "alice", ("pcprocess://steam",)),
+    window._accounts_loaded(
+        "steam", (LoginSummary("entry", "Example", "alice", ("pcprocess://steam",)),)
     )
     window.actions_edit.setText("not-an-action")
     window._start_fill_countdown()
@@ -1136,6 +1144,7 @@ def test_fill_countdown_handles_profiles_and_releases_queued_fill(
     window._start_fill_countdown()
     assert window._countdown_timer.isActive()
     assert "Warning: unverified filling is enabled" in window.status_label.text()
+    assert window._pending_fill_account_ids == ("entry",)
 
     window._countdown_tick()
     assert window._countdown == 1
@@ -1159,6 +1168,62 @@ def test_fill_countdown_handles_profiles_and_releases_queued_fill(
     window._pending_fill_app_id = None
     window._countdown_tick()
     assert not window._busy
+
+    window._service = None
+    window.close()
+    app.processEvents()
+
+
+def test_fill_now_uses_the_first_visible_account_and_its_uri_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = BitwardenAutofillerWindow(settings=settings)
+    window._service = FakeVaultService(
+        LoginSummary("alpha", "Alpha", "alpha-user", ("pcprocess://steam",))
+    )  # type: ignore[assignment]
+    window.app_id_edit.setText("steam")
+    window._accounts_loaded(
+        "steam",
+        (
+            LoginSummary(
+                "zulu",
+                "Zulu",
+                "alpha-user",
+                ("pcprocess://steam?actions=24",),
+            ),
+            LoginSummary(
+                "alpha",
+                "Alpha",
+                "zulu-user",
+                ("pcprocess://steam?actions=14",),
+            ),
+        ),
+    )
+    queued_fills: list[tuple[str | None, tuple[object, ...], str]] = []
+
+    def record_fill(
+        actions: tuple[object, ...], item_id: str | None, app_id: str
+    ) -> None:
+        queued_fills.append((item_id, actions, app_id))
+
+    monkeypatch.setattr(window, "_begin_fill", record_fill)
+    window.delay_spin.setValue(0)
+    window._start_fill_countdown()
+    assert queued_fills == [("alpha", parse_action_sequence("14"), "steam")]
+
+    window.account_sort_combo.setCurrentIndex(1)
+    window._start_fill_countdown()
+    assert queued_fills[-1] == ("zulu", parse_action_sequence("24"), "steam")
+
+    window.account_search_edit.setText("zulu-user")
+    window._start_fill_countdown()
+    assert queued_fills[-1] == ("alpha", parse_action_sequence("14"), "steam")
+
+    window.account_search_edit.setText("no-matching-account")
+    window._start_fill_countdown()
+    assert "No accounts match the current search" in window.status_label.text()
 
     window._service = None
     window.close()

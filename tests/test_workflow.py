@@ -74,6 +74,44 @@ def test_workflow_uses_summary_username_without_fetching_full_item() -> None:
     assert input_adapter.operations == [("type", "alice")]
 
 
+def test_workflow_respects_filtered_account_ids_and_their_display_order() -> None:
+    service = FakeService()
+    input_adapter = FakeInput()
+
+    result = fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("14A24"),
+        input_adapter,
+        item_ids=("second", "stale", "first", "second"),
+    )
+
+    assert result.matched_items == 2
+    assert result.selected_items == 2
+    assert service.calls == [("list", "app"), ("get", "first")]
+    assert input_adapter.operations == [
+        ("type", "bob"),
+        ("type", "password-first"),
+    ]
+
+
+def test_workflow_limits_fill_to_the_visible_account_ids() -> None:
+    service = FakeService()
+    input_adapter = FakeInput()
+
+    result = fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("14"),
+        input_adapter,
+        item_ids=("second",),
+    )
+
+    assert result.matched_items == 1
+    assert result.selected_items == 1
+    assert input_adapter.operations == [("type", "bob")]
+
+
 def test_selected_login_workflow_fills_only_the_requested_match() -> None:
     service = FakeService()
     input_adapter = FakeInput()

@@ -213,6 +213,7 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._pending_fill_item_id: str | None = None
         self._pending_fill_actions: tuple[Action, ...] | None = None
         self._pending_fill_app_id: str | None = None
+        self._pending_fill_account_ids: tuple[str, ...] | None = None
         self._pending_app_detection = False
         self._temporary_clipboard_text: str | None = None
         self._temporary_clipboard_token: str | None = None
@@ -363,6 +364,11 @@ class BitwardenAutofillerWindow(QMainWindow):
         self.fill_button = QPushButton("Fill now")
         self.fill_button.setObjectName("fillButton")
         self.fill_button.setEnabled(False)
+        self.fill_button.setToolTip(
+            "Uses the current search and sort order. A matching account-specific URI "
+            "profile on the first visible login takes precedence; otherwise the fill "
+            "sequence is scoped to the visible accounts."
+        )
         target_buttons.addWidget(self.detect_app_button)
         target_buttons.addWidget(self.refresh_accounts_button)
         target_buttons.addWidget(self.fill_button)
@@ -715,31 +721,10 @@ class BitwardenAutofillerWindow(QMainWindow):
 
     def _refresh_account_rows(self, _changed: object = None) -> None:
         query = self.account_search_edit.text().strip().casefold()
-        sort_by_username = self.account_sort_combo.currentData() == "username"
-        if sort_by_username:
-            ordered_matches = sorted(
-                self._matches,
-                key=lambda summary: (
-                    not bool(summary.username),
-                    summary.username.casefold(),
-                    summary.name.casefold(),
-                    summary.id,
-                ),
-            )
-        else:
-            ordered_matches = sorted(
-                self._matches,
-                key=lambda summary: (
-                    summary.name.casefold(),
-                    summary.username.casefold(),
-                    summary.id,
-                ),
-            )
-
         while self.accounts_rows_layout.count():
             self.accounts_rows_layout.takeAt(0)
         visible_count = 0
-        for summary in ordered_matches:
+        for summary in self._ordered_account_summaries():
             row = self._account_rows.get(summary.id)
             if row is None:
                 continue
@@ -774,6 +759,45 @@ class BitwardenAutofillerWindow(QMainWindow):
                 f"{len(self._matches)} account(s) mapped to {self._loaded_app_id}. "
                 "Choose an action on an account."
             )
+
+    def _ordered_account_summaries(self) -> tuple[LoginSummary, ...]:
+        if self.account_sort_combo.currentData() == "username":
+            return tuple(
+                sorted(
+                    self._matches,
+                    key=lambda summary: (
+                        not bool(summary.username),
+                        summary.username.casefold(),
+                        summary.name.casefold(),
+                        summary.id,
+                    ),
+                )
+            )
+        return tuple(
+            sorted(
+                self._matches,
+                key=lambda summary: (
+                    summary.name.casefold(),
+                    summary.username.casefold(),
+                    summary.id,
+                ),
+            )
+        )
+
+    def _visible_account_summaries(self) -> tuple[LoginSummary, ...]:
+        ordered = self._ordered_account_summaries()
+        query = self.account_search_edit.text().strip().casefold()
+        return tuple(
+            summary
+            for summary in ordered
+            if (row := self._account_rows.get(summary.id)) is not None
+            and not row.isHidden()
+            and (
+                not query
+                or query in summary.name.casefold()
+                or query in summary.username.casefold()
+            )
+        )
 
     def _update_last_sync_label(self) -> None:
         if self._last_sync_at is None:
@@ -844,7 +868,12 @@ class BitwardenAutofillerWindow(QMainWindow):
             self.status_label.setText("No Bitwarden login is mapped to this app ID.")
             return
 
-        first_match = self._matches[0]
+        visible_matches = self._visible_account_summaries()
+        if not visible_matches:
+            self.status_label.setText("No accounts match the current search.")
+            return
+
+        first_match = visible_matches[0]
         try:
             profile_actions = (
                 profile_actions_for_uris(first_match.uris, app_id)
@@ -865,7 +894,12 @@ class BitwardenAutofillerWindow(QMainWindow):
         except ValueError as error:
             self.status_label.setText(str(error))
             return
-        self._queue_fill(None, actions, app_id)
+        self._queue_fill(
+            None,
+            actions,
+            app_id,
+            account_ids=tuple(summary.id for summary in visible_matches),
+        )
 
     def _actions_for_account(
         self, summary: LoginSummary, app_id: str
@@ -882,11 +916,16 @@ class BitwardenAutofillerWindow(QMainWindow):
         item_id: str | None,
         actions: tuple[Action, ...],
         app_id: str,
+        *,
+        account_ids: Sequence[str] | None = None,
     ) -> None:
         self._pending_app_detection = False
         self._pending_fill_item_id = item_id
         self._pending_fill_actions = actions
         self._pending_fill_app_id = app_id
+        self._pending_fill_account_ids = (
+            tuple(account_ids) if account_ids is not None else None
+        )
         self._countdown = self.delay_spin.value()
         if not self._countdown:
             self._begin_fill(actions, item_id, app_id)
@@ -915,6 +954,7 @@ class BitwardenAutofillerWindow(QMainWindow):
             app_id = self._pending_fill_app_id
             item_id = self._pending_fill_item_id
             if actions is None or app_id is None:
+                self._pending_fill_account_ids = None
                 self._set_busy(False)
                 return
             self._begin_fill(actions, item_id, app_id)
@@ -939,6 +979,8 @@ class BitwardenAutofillerWindow(QMainWindow):
         item_id: str | None,
         expected_app_id: str,
     ) -> None:
+        account_ids = self._pending_fill_account_ids
+        self._pending_fill_account_ids = None
         service = self._service
         if service is None:
             self.status_label.setText("Vault disconnected before filling could start.")
@@ -991,6 +1033,7 @@ class BitwardenAutofillerWindow(QMainWindow):
                         app_id,
                         actions,
                         adapter,
+                        item_ids=account_ids,
                         before_input=verifier.verify,
                     )
                 return _FillOutcome(result, verifier.unverified)

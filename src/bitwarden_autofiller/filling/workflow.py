@@ -42,10 +42,20 @@ def fill_for_app(
     actions: Sequence[Action],
     input_adapter: InputAdapter,
     *,
+    item_ids: Sequence[str] | None = None,
     before_input: Callable[[], None] | None = None,
 ) -> FillResult:
-    """Fill only explicitly mapped items, retrieving one item's secrets at a time."""
-    matches = tuple(service.list_matches(app_id))
+    """Fill mapped items, optionally narrowed and ordered by their IDs."""
+    all_matches = tuple(service.list_matches(app_id))
+    if item_ids is None:
+        matches = all_matches
+    else:
+        matches_by_id = {summary.id: summary for summary in all_matches}
+        matches = tuple(
+            matches_by_id[item_id]
+            for item_id in dict.fromkeys(item_ids)
+            if item_id in matches_by_id
+        )
     return _fill_matches(
         service,
         app_id,
