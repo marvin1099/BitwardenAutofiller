@@ -13,6 +13,10 @@ from ctypes.util import find_library
 from importlib import import_module
 from typing import Any
 
+from bitwarden_autofiller.desktop.wayland_session import (
+    PortalRestoreTokenError,
+    connect_portal_with_restore_token,
+)
 from bitwarden_autofiller.filling.execution import InputAdapter
 
 
@@ -29,34 +33,15 @@ class WaylandInputAdapter:
         clipboard_copy: Callable[[str], None] | None = None,
         clipboard_cleanup: Callable[[str], None] | None = None,
     ) -> None:
+        eitype = _load_eitype()
         try:
-            eitype = import_module("eitype")
-        except ImportError as error:
-            if isinstance(error, ModuleNotFoundError) and error.name == "eitype":
-                raise InputBackendError(
-                    "Wayland input requires the optional 'wayland' extra (eitype)"
-                ) from error
-            # Some eitype manylinux wheels bundle libxkbcommon without making
-            # it globally visible, although the extension expects its symbols
-            # from the process namespace. Loading the system ABI globally first
-            # lets the extension resolve that dependency without changing the
-            # user's library installation.
-            xkbcommon = find_library("xkbcommon")
-            if xkbcommon:
-                try:
-                    CDLL(xkbcommon, mode=RTLD_GLOBAL)
-                    eitype = import_module("eitype")
-                except (ImportError, OSError) as retry_error:
-                    raise InputBackendError(
-                        "Wayland input could not load eitype with system libxkbcommon"
-                    ) from retry_error
-            else:
-                raise InputBackendError(
-                    "Wayland input requires the optional 'wayland' extra (eitype)"
-                ) from error
-
-        try:
-            self._typer = eitype.EiType.connect_portal()
+            self._typer: Any = connect_portal_with_restore_token(
+                eitype.EiType.connect_portal_with_token
+            )
+        except PortalRestoreTokenError as error:
+            raise InputBackendError(
+                "Could not securely reuse Wayland desktop permission"
+            ) from error
         except Exception as error:
             raise InputBackendError(
                 "Could not obtain Wayland input permission from the desktop portal"
@@ -129,6 +114,34 @@ class WaylandInputAdapter:
         close = getattr(self._typer, "close", None)
         if callable(close):
             close()
+
+
+def _load_eitype() -> Any:
+    """Import eitype, retrying wheel symbol resolution with system xkbcommon."""
+    try:
+        return import_module("eitype")
+    except ImportError as error:
+        if isinstance(error, ModuleNotFoundError) and error.name == "eitype":
+            raise InputBackendError(
+                "Wayland input requires the optional 'wayland' extra (eitype)"
+            ) from error
+        # Some eitype manylinux wheels bundle libxkbcommon without making
+        # it globally visible, although the extension expects its symbols
+        # from the process namespace. Loading the system ABI globally first
+        # lets the extension resolve that dependency without changing the
+        # user's library installation.
+        xkbcommon = find_library("xkbcommon")
+        if xkbcommon:
+            try:
+                CDLL(xkbcommon, mode=RTLD_GLOBAL)
+                return import_module("eitype")
+            except (ImportError, OSError) as retry_error:
+                raise InputBackendError(
+                    "Wayland input could not load eitype with system libxkbcommon"
+                ) from retry_error
+        raise InputBackendError(
+            "Wayland input requires the optional 'wayland' extra (eitype)"
+        ) from error
 
 
 class PyAutoGuiInputAdapter:

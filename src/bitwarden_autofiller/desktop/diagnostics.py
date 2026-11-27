@@ -8,11 +8,12 @@ import subprocess
 import sys
 from ctypes.util import find_library
 from dataclasses import dataclass
-from importlib import import_module, util
+from importlib import util
 
 from bitwarden_autofiller.desktop.app_identity import (
     resolve_active_window_identity,
 )
+from bitwarden_autofiller.desktop.platforms import _load_eitype
 
 _PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
 _PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -107,8 +108,8 @@ def _diagnose_keymap(is_wayland: bool) -> DiagnosticItem:
     except (OSError, RuntimeError):
         xkbcommon = None
     try:
-        eitype = import_module("eitype")
-        input_provider_available = callable(eitype.EiType.connect_portal)
+        eitype = _load_eitype()
+        input_provider_available = callable(eitype.EiType.connect_portal_with_token)
     except Exception:
         input_provider_available = False
     if not xkbcommon or not input_provider_available:

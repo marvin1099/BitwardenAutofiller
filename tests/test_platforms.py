@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 from ctypes import RTLD_GLOBAL
@@ -10,7 +11,12 @@ from typing import Any, cast
 
 import pytest
 
-from bitwarden_autofiller.desktop import app_identity, platforms, wayland_identity
+from bitwarden_autofiller.desktop import (
+    app_identity,
+    platforms,
+    wayland_identity,
+    wayland_session,
+)
 from bitwarden_autofiller.desktop.app_identity import (
     ActiveApplicationUnavailable,
     ActiveApplicationVerifier,
@@ -52,7 +58,9 @@ def test_wayland_factory_uses_eitype_and_clipboard_injection(
 ) -> None:
     typer = FakeEiType()
     eitype = ModuleType("eitype")
-    eitype.EiType = SimpleNamespace(connect_portal=lambda: typer)  # type: ignore[attr-defined]
+    eitype.EiType = SimpleNamespace(  # type: ignore[attr-defined]
+        connect_portal_with_token=lambda _token: (typer, None)
+    )
     copied: list[str] = []
     monkeypatch.setitem(sys.modules, "eitype", eitype)
     monkeypatch.setattr("bitwarden_autofiller.desktop.platforms.sys.platform", "linux")
@@ -82,7 +90,9 @@ def test_wayland_pastes_only_the_unmappable_character_then_resumes_eitype(
     typer = FakeEiType()
     typer.unsupported_chars.add("☃")
     eitype = ModuleType("eitype")
-    eitype.EiType = SimpleNamespace(connect_portal=lambda: typer)  # type: ignore[attr-defined]
+    eitype.EiType = SimpleNamespace(  # type: ignore[attr-defined]
+        connect_portal_with_token=lambda _token: (typer, None)
+    )
     monkeypatch.setitem(sys.modules, "eitype", eitype)
     monkeypatch.setattr("bitwarden_autofiller.desktop.platforms.sys.platform", "linux")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
@@ -120,7 +130,9 @@ def test_wayland_unicode_paste_reports_unavailable_clipboard(
     typer = FakeEiType()
     typer.unsupported_chars.add("☃")
     eitype = ModuleType("eitype")
-    eitype.EiType = SimpleNamespace(connect_portal=lambda: typer)  # type: ignore[attr-defined]
+    eitype.EiType = SimpleNamespace(  # type: ignore[attr-defined]
+        connect_portal_with_token=lambda _token: (typer, None)
+    )
     monkeypatch.setitem(sys.modules, "eitype", eitype)
     monkeypatch.setattr("bitwarden_autofiller.desktop.platforms.sys.platform", "linux")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
@@ -158,7 +170,9 @@ def test_wayland_unicode_paste_cleans_qt_clipboard_after_input_failure(
     typer = FailingPasteTyper()
     typer.unsupported_chars.add("☃")
     eitype = ModuleType("eitype")
-    eitype.EiType = SimpleNamespace(connect_portal=lambda: typer)  # type: ignore[attr-defined]
+    eitype.EiType = SimpleNamespace(  # type: ignore[attr-defined]
+        connect_portal_with_token=lambda _token: (typer, None)
+    )
     monkeypatch.setitem(sys.modules, "eitype", eitype)
     monkeypatch.setattr("bitwarden_autofiller.desktop.platforms.sys.platform", "linux")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
@@ -349,6 +363,140 @@ def test_wayland_does_not_silently_fall_back_to_x11(
 
     with pytest.raises(InputBackendError, match="Wayland"):
         create_input_adapter()
+
+
+def test_wayland_portal_restore_token_is_reused_and_stored_privately(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class ClosableSession(FakeEiType):
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    token_path = tmp_path / "cache" / "wayland-portal-token"
+    monkeypatch.setattr(
+        wayland_session, "default_restore_token_path", lambda: token_path
+    )
+    tokens: list[str | None] = []
+    sessions: list[ClosableSession] = []
+
+    def connect(token: str | None) -> tuple[ClosableSession, str]:
+        tokens.append(token)
+        session = ClosableSession()
+        sessions.append(session)
+        return session, "opaque-portal-restore-token"
+
+    eitype = SimpleNamespace(EiType=SimpleNamespace(connect_portal_with_token=connect))
+    monkeypatch.setattr(platforms, "import_module", lambda _: eitype)
+
+    first_adapter = WaylandInputAdapter()
+    first_adapter.close()
+    second_adapter = WaylandInputAdapter()
+    second_adapter.close()
+
+    assert tokens == [None, "opaque-portal-restore-token"]
+    assert [session.closed for session in sessions] == [True, True]
+    assert token_path.read_text(encoding="utf-8") == "opaque-portal-restore-token"
+    if sys.platform != "win32":
+        assert token_path.stat().st_mode & 0o777 == 0o600
+        assert token_path.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits only")
+def test_wayland_restore_token_rejects_group_or_world_readable_file(
+    tmp_path: Path,
+) -> None:
+    token_path = tmp_path / "wayland-portal-token"
+    token_path.write_text("opaque-portal-restore-token", encoding="utf-8")
+    token_path.chmod(0o644)
+    connector_called = False
+
+    def connect(_token: str | None) -> tuple[FakeEiType, None]:
+        nonlocal connector_called
+        connector_called = True
+        return FakeEiType(), None
+
+    with pytest.raises(wayland_session.PortalRestoreTokenError, match="owner-only"):
+        wayland_session.connect_portal_with_restore_token(
+            connect,
+            token_path=token_path,
+        )
+
+    assert not connector_called
+
+
+def test_wayland_restore_token_write_failure_closes_session(
+    tmp_path: Path,
+) -> None:
+    class ClosableSession(FakeEiType):
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    blocking_parent = tmp_path / "not-a-directory"
+    session = ClosableSession()
+
+    def connect(_token: str | None) -> tuple[ClosableSession, str]:
+        blocking_parent.write_text("not a directory", encoding="utf-8")
+        return session, "valid-portal-restore-token"
+
+    with pytest.raises(wayland_session.PortalRestoreTokenError):
+        wayland_session.connect_portal_with_restore_token(
+            connect,
+            token_path=blocking_parent / "wayland-portal-token",
+        )
+
+    assert session.closed
+
+
+@pytest.mark.parametrize("restore_token", ("", " invalid", "invalid\n"))
+def test_wayland_portal_rejects_invalid_returned_token(
+    tmp_path: Path,
+    restore_token: str,
+) -> None:
+    class ClosableSession(FakeEiType):
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = ClosableSession()
+
+    with pytest.raises(wayland_session.PortalRestoreTokenError):
+        wayland_session.connect_portal_with_restore_token(
+            lambda _token: (session, restore_token),
+            token_path=tmp_path / "wayland-portal-token",
+        )
+
+    assert session.closed
+
+
+@pytest.mark.parametrize("invalid_contents", (b"", b" ", b"x" * 4097, b"\xff"))
+def test_wayland_restore_token_rejects_invalid_existing_file(
+    tmp_path: Path,
+    invalid_contents: bytes,
+) -> None:
+    token_path = tmp_path / "wayland-portal-token"
+    token_path.write_bytes(invalid_contents)
+    if os.name == "posix":
+        token_path.chmod(0o600)
+    connector_called = False
+
+    def connect(_token: str | None) -> tuple[FakeEiType, None]:
+        nonlocal connector_called
+        connector_called = True
+        return FakeEiType(), None
+
+    with pytest.raises(wayland_session.PortalRestoreTokenError):
+        wayland_session.connect_portal_with_restore_token(
+            connect,
+            token_path=token_path,
+        )
+
+    assert not connector_called
 
 
 def test_wayland_requires_explicit_app_identity(
@@ -639,7 +787,9 @@ def test_eitype_loader_uses_system_xkbcommon_for_wheel_symbol_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     typer = FakeEiType()
-    eitype = SimpleNamespace(EiType=SimpleNamespace(connect_portal=lambda: typer))
+    eitype = SimpleNamespace(
+        EiType=SimpleNamespace(connect_portal_with_token=lambda _token: (typer, None))
+    )
     imports = 0
 
     def import_eitype(name: str) -> object:

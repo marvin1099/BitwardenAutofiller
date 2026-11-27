@@ -1,9 +1,10 @@
 import subprocess
+from ctypes import RTLD_GLOBAL
 from types import SimpleNamespace
 
 import pytest
 
-from bitwarden_autofiller.desktop import diagnostics
+from bitwarden_autofiller.desktop import diagnostics, platforms
 from bitwarden_autofiller.desktop.app_identity import (
     ActiveApplicationUnavailable,
     ActiveWindowIdentity,
@@ -72,10 +73,10 @@ def test_wayland_diagnostics_probe_portal_without_opening_input_session(
     )
     monkeypatch.setattr(diagnostics, "find_library", lambda _: "/lib/libxkbcommon.so")
     monkeypatch.setattr(
-        diagnostics,
+        platforms,
         "import_module",
         lambda _: SimpleNamespace(
-            EiType=SimpleNamespace(connect_portal=forbidden_session)
+            EiType=SimpleNamespace(connect_portal_with_token=forbidden_session)
         ),
     )
     monkeypatch.setattr(
@@ -116,11 +117,12 @@ def test_diagnostics_report_missing_wayland_dependencies_without_input(
     )
     monkeypatch.setattr(diagnostics, "find_library", lambda _: None)
     monkeypatch.setattr(
-        "bitwarden_autofiller.desktop.diagnostics.import_module",
-        lambda _: (_ for _ in ()).throw(ModuleNotFoundError("eitype")),
+        "bitwarden_autofiller.desktop.platforms.find_library",
+        lambda _: None,
     )
     monkeypatch.setattr(
-        "bitwarden_autofiller.desktop.diagnostics.util.find_spec", lambda _: None
+        "bitwarden_autofiller.desktop.platforms.import_module",
+        lambda _: (_ for _ in ()).throw(ModuleNotFoundError("eitype")),
     )
     monkeypatch.setattr(
         diagnostics,
@@ -157,7 +159,11 @@ def test_diagnostics_report_missing_portal_interface_and_gui_clipboard(
     )
     monkeypatch.setattr(diagnostics, "find_library", lambda _: None)
     monkeypatch.setattr(
-        "bitwarden_autofiller.desktop.diagnostics.import_module",
+        "bitwarden_autofiller.desktop.platforms.find_library",
+        lambda _: None,
+    )
+    monkeypatch.setattr(
+        "bitwarden_autofiller.desktop.platforms.import_module",
         lambda _: (_ for _ in ()).throw(ModuleNotFoundError("eitype")),
     )
     monkeypatch.setattr(
@@ -171,3 +177,36 @@ def test_diagnostics_report_missing_portal_interface_and_gui_clipboard(
     assert report[0].status == "unavailable"
     assert report[2].status == "unavailable"
     assert report[2].detail == "The GUI clipboard object is unavailable."
+
+
+def test_wayland_diagnostics_retry_eitype_with_system_xkbcommon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_eitype = SimpleNamespace(
+        EiType=SimpleNamespace(connect_portal_with_token=lambda _: None)
+    )
+    imports = 0
+    loaded: list[tuple[str, int]] = []
+
+    def import_eitype(name: str) -> object:
+        nonlocal imports
+        assert name == "eitype"
+        imports += 1
+        if imports == 1:
+            raise ImportError("undefined xkbcommon symbol")
+        return fake_eitype
+
+    monkeypatch.setattr(diagnostics, "find_library", lambda _: "libxkbcommon.so.0")
+    monkeypatch.setattr(platforms, "find_library", lambda _: "libxkbcommon.so.0")
+    monkeypatch.setattr(platforms, "import_module", import_eitype)
+    monkeypatch.setattr(
+        platforms,
+        "CDLL",
+        lambda name, mode: loaded.append((name, mode)),
+    )
+
+    diagnostic = diagnostics._diagnose_keymap(is_wayland=True)
+
+    assert diagnostic.status == "not probed"
+    assert imports == 2
+    assert loaded == [("libxkbcommon.so.0", RTLD_GLOBAL)]

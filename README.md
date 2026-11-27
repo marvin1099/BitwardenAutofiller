@@ -208,7 +208,8 @@ TLS.
   application fails closed rather than silently falling back to X11 input. Text
   is typed character-by-character using the active keymap; only an unmappable
   character is sent through the clipboard paste fallback before keymap typing
-  resumes.
+  resumes. Portal restore tokens are saved in the app's user cache with
+  owner-only permissions so “allow next time” can be reused on later fills.
 - Autofill necessarily places selected credential strings in process memory
   and sends them to the focused application. This is not an OS-level sandbox
   against a process running as the same user.
