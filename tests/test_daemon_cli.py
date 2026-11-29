@@ -9,6 +9,10 @@ from bitwarden_autofiller.daemon import cli as daemon_cli
 class FakeService:
     def __init__(self) -> None:
         self.closed = False
+        self.synced = False
+
+    def sync(self) -> None:
+        self.synced = True
 
     def close(self) -> None:
         self.closed = True
@@ -54,6 +58,7 @@ def test_daemon_start_authenticates_and_closes_service(
 
     assert result == 0
     assert daemon.served and daemon.stopped
+    assert service.synced
     assert service.closed
     assert bw_options == [(Path("bw"), True, None)]
     assert "127.0.0.1:64756" in capsys.readouterr().out

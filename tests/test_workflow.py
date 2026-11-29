@@ -8,6 +8,7 @@ from bitwarden_autofiller.vault.items import LoginCredentials, LoginSummary
 class FakeService:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.login_totp: str | None = None
         self.logins: tuple[LoginSummary, ...] = (
             LoginSummary("first", "First", "alice", ("pcprocess://app",)),
             LoginSummary("second", "Second", "bob", ("pcprocess://app",)),
@@ -17,10 +18,19 @@ class FakeService:
         self.calls.append(("list", app_id))
         return self.logins
 
-    def get_login(self, app_id: str, item_id: str) -> LoginCredentials:
+    def get_login(
+        self,
+        app_id: str,
+        item_id: str,
+        *,
+        verified_summary: LoginSummary | None = None,
+    ) -> LoginCredentials:
         self.calls.append(("get", item_id))
         return LoginCredentials(
-            item_id, username=f"user-{item_id}", password=f"password-{item_id}"
+            item_id,
+            username=f"user-{item_id}",
+            password=f"password-{item_id}",
+            totp=self.login_totp,
         )
 
     def get_totp(self, app_id: str, item_id: str) -> str:
@@ -112,6 +122,54 @@ def test_workflow_limits_fill_to_the_visible_account_ids() -> None:
     assert input_adapter.operations == [("type", "bob")]
 
 
+def test_account_hint_selects_one_matching_login() -> None:
+    service = FakeService()
+    input_adapter = FakeInput()
+
+    result = fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("CE14"),
+        input_adapter,
+        account_hint="BOB",
+    )
+
+    assert result.matched_items == 2
+    assert result.selected_items == 1
+    assert service.calls == [("list", "app")]
+    assert input_adapter.operations == [("type", "bob")]
+
+
+@pytest.mark.parametrize(
+    ("hint", "message"),
+    (
+        ("unknown", "No mapped login matches"),
+        ("duplicate", "matches multiple mapped logins"),
+    ),
+)
+def test_account_hint_rejects_unknown_or_ambiguous_matches(
+    hint: str, message: str
+) -> None:
+    service = FakeService()
+    if hint == "duplicate":
+        service.logins = (
+            LoginSummary("first", "duplicate", "alice", ("pcprocess://app",)),
+            LoginSummary("second", "duplicate", "bob", ("pcprocess://app",)),
+        )
+    input_adapter = FakeInput()
+
+    with pytest.raises(ValueError, match=message):
+        fill_for_app(
+            service,
+            "app",
+            parse_action_sequence("CE14"),
+            input_adapter,
+            account_hint=hint,
+        )
+
+    assert input_adapter.operations == []
+
+
 def test_selected_login_workflow_fills_only_the_requested_match() -> None:
     service = FakeService()
     input_adapter = FakeInput()
@@ -141,6 +199,70 @@ def test_selected_login_workflow_rejects_a_stale_or_unmapped_item() -> None:
             parse_action_sequence("14"),
             FakeInput(),
         )
+
+
+def test_workflow_skips_totp_for_login_without_configured_totp() -> None:
+    service = FakeService()
+    service.logins = (
+        LoginSummary("first", "First", "alice", ("pcprocess://app",), has_totp=False),
+    )
+    input_adapter = FakeInput()
+
+    fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("C14724635"),
+        input_adapter,
+    )
+
+    assert service.calls == [("list", "app"), ("get", "first")]
+    assert input_adapter.operations == [
+        ("type", "user-first"),
+        ("key", "Tab"),
+        ("type", "password-first"),
+        ("key", "Return"),
+    ]
+
+
+def test_workflow_fetches_totp_when_configured_on_the_selected_login() -> None:
+    service = FakeService()
+    service.login_totp = "otpauth://totp/example"
+    service.logins = (
+        LoginSummary("first", "First", "alice", ("pcprocess://app",), has_totp=True),
+    )
+    input_adapter = FakeInput()
+
+    fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("C14724635"),
+        input_adapter,
+    )
+
+    assert service.calls == [
+        ("list", "app"),
+        ("get", "first"),
+        ("totp", "first"),
+    ]
+    assert input_adapter.operations[-1] == ("copy", "123456")
+
+
+def test_workflow_skips_totp_only_profile_when_summary_says_it_is_missing() -> None:
+    service = FakeService()
+    service.logins = (
+        LoginSummary("first", "First", "alice", ("pcprocess://app",), has_totp=False),
+    )
+    input_adapter = FakeInput()
+
+    fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("C35"),
+        input_adapter,
+    )
+
+    assert service.calls == [("list", "app")]
+    assert input_adapter.operations == []
 
 
 def test_workflow_has_no_side_effects_when_no_items_match() -> None:

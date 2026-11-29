@@ -52,6 +52,7 @@ def test_items_response_exposes_only_login_summaries() -> None:
                     "login": {
                         "username": "alice",
                         "password": "never-retain-this",
+                        "totp": "otpauth://totp/never-retain-this-either",
                         "uris": [{"uri": "pcprocess://app"}],
                     },
                 },
@@ -63,9 +64,36 @@ def test_items_response_exposes_only_login_summaries() -> None:
     summaries = summaries_from_response(response)
 
     assert summaries == (
-        LoginSummary("1", "Private entry", "alice", ("pcprocess://app",)),
+        LoginSummary(
+            "1", "Private entry", "alice", ("pcprocess://app",), has_totp=True
+        ),
     )
     assert "never-retain-this" not in repr(summaries)
+    assert "never-retain-this-either" not in repr(summaries)
+
+
+def test_item_summary_marks_missing_totp_without_retaining_secret() -> None:
+    summaries = summaries_from_response(
+        {
+            "success": True,
+            "data": {
+                "data": [
+                    {
+                        "id": "1",
+                        "type": 1,
+                        "name": "Private entry",
+                        "login": {
+                            "username": "alice",
+                            "totp": None,
+                            "uris": [{"uri": "pcprocess://app"}],
+                        },
+                    }
+                ]
+            },
+        }
+    )
+
+    assert summaries[0].has_totp is False
 
 
 def test_selected_item_response_returns_one_secret_record() -> None:

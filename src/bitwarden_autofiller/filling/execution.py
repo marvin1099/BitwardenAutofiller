@@ -86,6 +86,10 @@ def execute_fill_actions(
             selected_value = credentials.password
         elif action is Action.TOTP:
             selected_value = totp_provider() if totp_provider is not None else None
+        elif action is Action.HINT:
+            # Hints select accounts before execution; reaching this branch
+            # means the action was not partitioned by group_account_actions.
+            raise ValueError("Account hint actions must be resolved before execution")
         elif action is Action.TYPE:
             if selected_value:
                 perform_input(partial(input_adapter.type_text, selected_value))

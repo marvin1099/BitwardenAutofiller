@@ -370,10 +370,10 @@ def test_wayland_portal_restore_token_is_reused_and_stored_privately(
     tmp_path: Path,
 ) -> None:
     class ClosableSession(FakeEiType):
-        closed = False
+        close_count = 0
 
         def close(self) -> None:
-            self.closed = True
+            self.close_count += 1
 
     token_path = tmp_path / "cache" / "wayland-portal-token"
     monkeypatch.setattr(
@@ -393,11 +393,14 @@ def test_wayland_portal_restore_token_is_reused_and_stored_privately(
 
     first_adapter = WaylandInputAdapter()
     first_adapter.close()
+    first_adapter.close()
     second_adapter = WaylandInputAdapter()
     second_adapter.close()
 
     assert tokens == [None, "opaque-portal-restore-token"]
-    assert [session.closed for session in sessions] == [True, True]
+    assert [session.close_count for session in sessions] == [1, 1]
+    assert first_adapter._typer is None
+    assert second_adapter._typer is None
     assert token_path.read_text(encoding="utf-8") == "opaque-portal-restore-token"
     if sys.platform != "win32":
         assert token_path.stat().st_mode & 0o777 == 0o600
@@ -875,6 +878,8 @@ def test_lazy_input_backend_does_not_initialize_until_requested() -> None:
     assert created == []
 
     adapter.type_text("sensitive value")
+    adapter.close()
+    assert adapter._adapter is None
     adapter.close()
 
     assert created == ["created"]

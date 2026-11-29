@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sys
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -35,7 +36,10 @@ from bitwarden_autofiller.desktop.gui import (
     _operation_error_message,
 )
 from bitwarden_autofiller.desktop.platforms import InputBackendError, LazyInputAdapter
-from bitwarden_autofiller.filling.actions import parse_action_sequence
+from bitwarden_autofiller.filling.actions import (
+    DEFAULT_ACTION_TEXT,
+    parse_action_sequence,
+)
 from bitwarden_autofiller.filling.execution import PartialFillError
 from bitwarden_autofiller.filling.workflow import FillResult
 from bitwarden_autofiller.vault.bitwarden import BitwardenCLI
@@ -54,7 +58,13 @@ class FakeVaultService:
     def sync(self) -> None:
         self.events.append("sync")
 
-    def get_login(self, _app_id: str, item_id: str) -> LoginCredentials:
+    def get_login(
+        self,
+        _app_id: str,
+        item_id: str,
+        *,
+        verified_summary: LoginSummary | None = None,
+    ) -> LoginCredentials:
         return LoginCredentials(item_id, username="alice", password="secret-password")
 
     def get_totp(self, _app_id: str, _item_id: str) -> str:
@@ -91,6 +101,7 @@ def test_gui_builds_without_connecting_to_a_real_vault(tmp_path: Path) -> None:
     assert not window.refresh_accounts_button.isEnabled()
     assert not window.sync_vault_button.isEnabled()
     assert window.last_sync_label.text() == "Last successful sync: never"
+    assert window.actions_edit.text() == DEFAULT_ACTION_TEXT
     assert window.account_search_edit.placeholderText() == "Search by name or username"
     assert window.account_sort_combo.count() == 2
     assert "current search and sort order" in window.fill_button.toolTip()
@@ -129,6 +140,18 @@ def test_gui_builds_without_connecting_to_a_real_vault(tmp_path: Path) -> None:
     assert "do-not-persist-this-password" not in settings_path.read_text(
         encoding="utf-8"
     )
+
+
+def test_gui_migrates_the_previous_default_action_sequence(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("actions", "C14724635")
+
+    window = BitwardenAutofillerWindow(settings=settings)
+
+    assert window.actions_edit.text() == DEFAULT_ACTION_TEXT
+    window.close()
+    app.processEvents()
 
 
 def test_gui_ignores_invalid_sync_time_and_toggles_advanced_controls(
@@ -220,6 +243,34 @@ def test_sync_button_syncs_vault_then_reloads_mapped_accounts(
     app.processEvents()
 
 
+def test_successful_connection_automatically_syncs_before_loading_accounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    summary = LoginSummary("entry", "Example", "alice", ("pcprocess://steam",))
+    service = FakeVaultService(summary)
+    window = BitwardenAutofillerWindow(settings=settings)
+    window._service = None
+    window.app_id_edit.setText("steam")
+
+    def run_worker(operation: object, on_complete: object) -> None:
+        assert callable(operation) and callable(on_complete)
+        on_complete(operation())
+
+    monkeypatch.setattr(window, "_start_worker", run_worker)
+
+    window._connected(service)  # type: ignore[arg-type]
+
+    assert service.events == ["sync", "list_matches"]
+    assert window._matches == (summary,)
+    assert window._loaded_app_id == "steam"
+    assert window.status_label.text() == "Mapped accounts refreshed."
+    window._service = None
+    window.close()
+    app.processEvents()
+
+
 def test_gui_handles_missing_vault_and_target_state(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
@@ -260,6 +311,43 @@ def test_gui_handles_missing_vault_and_target_state(tmp_path: Path) -> None:
     window.close()
     app.processEvents()
     assert service.events == []
+
+
+def test_disconnect_closes_reused_input_adapter(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = BitwardenAutofillerWindow(settings=settings)
+    service = FakeVaultService(
+        LoginSummary("entry", "Example", "alice", ("pcprocess://steam",))
+    )
+    window._service = service  # type: ignore[assignment]
+
+    class RecordingAdapter:
+        close_count = 0
+
+        def type_text(self, _text: str) -> None:
+            return
+
+        def press_key(self, _key: str) -> None:
+            return
+
+        def copy_text(self, _text: str) -> None:
+            return
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    adapter = RecordingAdapter()
+    window._input_adapter = LazyInputAdapter(lambda: adapter)
+    window._input_adapter.prepare()
+
+    window._disconnect_from_vault()
+
+    assert adapter.close_count == 1
+    assert window._input_adapter is None
+    assert service.events == ["close"]
+    window.close()
+    app.processEvents()
 
 
 def test_successful_sync_without_target_is_timestamped(tmp_path: Path) -> None:
@@ -325,6 +413,7 @@ def test_main_configures_and_runs_the_qt_application(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[object] = []
+    timer_callbacks: list[Callable[[], None]] = []
 
     class FakeApplication:
         def __init__(self, arguments: list[str]) -> None:
@@ -333,8 +422,15 @@ def test_main_configures_and_runs_the_qt_application(
         def setApplicationName(self, name: str) -> None:
             calls.append(name)
 
+        def quit(self) -> None:
+            calls.append("quit")
+
         def exec(self) -> int:
             calls.append("exec")
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+            timer_callbacks[0]()
             return 23
 
     class FakeWindow:
@@ -344,9 +440,32 @@ def test_main_configures_and_runs_the_qt_application(
         def show(self) -> None:
             calls.append("show")
 
+        def close(self) -> bool:
+            calls.append("close")
+            return True
+
+    class FakeTimeout:
+        def connect(self, callback: Callable[[], None]) -> None:
+            timer_callbacks.append(callback)
+
+    class FakeTimer:
+        def __init__(self, _parent: object) -> None:
+            self.timeout = FakeTimeout()
+
+        def setInterval(self, interval: int) -> None:
+            calls.append(("interval", interval))
+
+        def start(self) -> None:
+            calls.append("timer-start")
+
+        def stop(self) -> None:
+            calls.append("timer-stop")
+
     monkeypatch.setattr(gui_module, "configure_logging", lambda: calls.append("log"))
     monkeypatch.setattr(gui_module, "QApplication", FakeApplication)
     monkeypatch.setattr(gui_module, "BitwardenAutofillerWindow", FakeWindow)
+    monkeypatch.setattr(gui_module, "QTimer", FakeTimer)
+    previous_handler = signal.getsignal(signal.SIGINT)
 
     assert gui_module.main(["--mock-argument"]) == 23
     assert calls == [
@@ -355,8 +474,14 @@ def test_main_configures_and_runs_the_qt_application(
         "Bitwarden Autofiller",
         "window",
         "show",
+        ("interval", 100),
+        "timer-start",
         "exec",
+        "close",
+        "quit",
+        "timer-stop",
     ]
+    assert signal.getsignal(signal.SIGINT) is previous_handler
 
 
 def test_accounts_view_shows_names_and_per_account_actions(tmp_path: Path) -> None:
@@ -484,6 +609,99 @@ def test_account_actions_validate_mapping_and_copy_only_requested_value(
     )
     with pytest.raises(ValueError, match="no username value"):
         window._copy_account_value(missing_username, "steam", "empty", "copy_username")
+
+    window._service = None
+    window.close()
+    app.processEvents()
+
+
+def test_account_autofill_click_logs_event_without_account_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = BitwardenAutofillerWindow(settings=settings)
+    summary = LoginSummary(
+        "private-entry-id",
+        "Private entry name",
+        "private-username",
+        ("pcprocess://steam",),
+    )
+    window._service = FakeVaultService(summary)  # type: ignore[assignment]
+    window._matches = (summary,)
+    window._loaded_app_id = "steam"
+    window.app_id_edit.setText("steam")
+    queued: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        window,
+        "_queue_fill",
+        lambda *args, **_kwargs: queued.append(args),
+    )
+
+    with caplog.at_level("INFO", logger="bitwarden_autofiller.desktop.gui"):
+        window._account_action_requested("private-entry-id", "autofill")
+
+    assert len(queued) == 1
+    assert "Account Autofill button clicked" in caplog.text
+    assert "private-entry-id" not in caplog.text
+    assert "private-username" not in caplog.text
+    assert "Private entry name" not in caplog.text
+
+    window._service = None
+    window.close()
+    app.processEvents()
+
+
+def test_fill_countdown_logs_when_wait_finishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = BitwardenAutofillerWindow(settings=settings)
+    window.delay_spin.setValue(1)
+    begin_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        window,
+        "_begin_fill",
+        lambda *args: begin_calls.append(args),
+    )
+
+    with caplog.at_level("INFO", logger="bitwarden_autofiller.desktop.gui"):
+        window._queue_fill(None, parse_action_sequence("14"), "steam")
+        window._countdown_tick()
+
+    assert len(begin_calls) == 1
+    assert "Autofill countdown requested: 1 second(s)" in caplog.text
+    assert "Autofill wait timer finished after " in caplog.text
+    assert "steam" not in caplog.text
+
+    window.close()
+    app.processEvents()
+
+
+def test_copy_totp_reports_missing_configuration_without_vault_request(
+    tmp_path: Path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = BitwardenAutofillerWindow(settings=settings)
+    summary = LoginSummary(
+        "entry", "Example", "alice", ("pcprocess://steam",), has_totp=False
+    )
+    service = FakeVaultService(summary)
+    window._service = service  # type: ignore[assignment]
+    window._matches = (summary,)
+    window._loaded_app_id = "steam"
+    window.app_id_edit.setText("steam")
+
+    window._account_action_requested("entry", "copy_totp")
+
+    assert window.status_label.text() == "The selected login has no TOTP configured."
+    assert service.events == []
 
     window._service = None
     window.close()
@@ -643,6 +861,7 @@ def test_gui_smoke_uses_only_a_mock_bw_for_connect_sync_and_account_search(
         assert [call["arguments"][0] for call in calls] == [
             "status",
             "unlock",
+            "sync",
             "list",
             "sync",
             "list",
@@ -1231,7 +1450,7 @@ def test_fill_now_uses_the_first_visible_account_and_its_uri_profile(
 
 
 @pytest.mark.parametrize("item_id", ("entry", None))
-def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
+def test_begin_fill_reuses_adapter_and_closes_it_when_window_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item_id: str | None
 ) -> None:
     app = QApplication.instance() or QApplication([])
@@ -1245,7 +1464,7 @@ def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
     window.app_id_edit.setText("steam")
 
     class RecordingAdapter:
-        closed = False
+        close_count = 0
 
         def type_text(self, _text: str) -> None:
             return
@@ -1257,9 +1476,16 @@ def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
             return
 
         def close(self) -> None:
-            self.closed = True
+            self.close_count += 1
 
     adapter = RecordingAdapter()
+    adapter_factory_calls = 0
+
+    def create_adapter(**_kwargs: object) -> RecordingAdapter:
+        nonlocal adapter_factory_calls
+        adapter_factory_calls += 1
+        return adapter
+
     verifier_calls: list[str] = []
 
     class FakeVerifier:
@@ -1272,9 +1498,11 @@ def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
             verifier_calls.append("verified")
 
     workflow_calls: list[str] = []
+    account_hints: list[object] = []
 
     def run_fill(*args: object, **kwargs: object) -> FillResult:
         workflow_calls.append("selected" if item_id is not None else "all")
+        account_hints.append(kwargs.get("account_hint"))
         input_adapter = args[4] if item_id is not None else args[3]
         cast(LazyInputAdapter, input_adapter).prepare()
         before_input = kwargs["before_input"]
@@ -1287,17 +1515,23 @@ def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
         on_complete(operation())
 
     monkeypatch.setattr(gui_module, "ActiveApplicationVerifier", FakeVerifier)
-    monkeypatch.setattr(gui_module, "create_input_adapter", lambda **_kwargs: adapter)
+    monkeypatch.setattr(gui_module, "create_input_adapter", create_adapter)
     monkeypatch.setattr(gui_module, "fill_selected_login", run_fill)
     monkeypatch.setattr(gui_module, "fill_for_app", run_fill)
     monkeypatch.setattr(window, "_start_worker", run_worker)
     window.allow_unverified_target_check.setChecked(True)
 
     window._begin_fill(parse_action_sequence("14"), item_id, "steam")
+    window._begin_fill(parse_action_sequence("14"), item_id, "steam")
 
-    assert workflow_calls == ["selected" if item_id is not None else "all"]
-    assert verifier_calls == ["steam", "verified"]
-    assert adapter.closed
+    expected_workflow = "selected" if item_id is not None else "all"
+    assert workflow_calls == [expected_workflow, expected_workflow]
+    expected_hint = item_id if item_id is not None else None
+    assert account_hints == [expected_hint, expected_hint]
+    assert verifier_calls == ["steam", "verified", "steam", "verified"]
+    assert adapter_factory_calls == 1
+    assert adapter.close_count == 0
+    assert window._input_adapter is not None
     assert "Warning: active application could not be verified" in (
         window.status_label.text()
     )
@@ -1305,3 +1539,4 @@ def test_begin_fill_uses_selected_or_all_mapped_workflow_and_closes_adapter(
     window._service = None
     window.close()
     app.processEvents()
+    assert adapter.close_count == 1

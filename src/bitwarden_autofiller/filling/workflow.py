@@ -22,7 +22,13 @@ class FillService(Protocol):
 
     def list_matches(self, app_id: str) -> Sequence[LoginSummary]: ...
 
-    def get_login(self, app_id: str, item_id: str) -> LoginCredentials: ...
+    def get_login(
+        self,
+        app_id: str,
+        item_id: str,
+        *,
+        verified_summary: LoginSummary | None = None,
+    ) -> LoginCredentials: ...
 
     def get_totp(self, app_id: str, item_id: str) -> str: ...
 
@@ -43,9 +49,10 @@ def fill_for_app(
     input_adapter: InputAdapter,
     *,
     item_ids: Sequence[str] | None = None,
+    account_hint: str | None = None,
     before_input: Callable[[], None] | None = None,
 ) -> FillResult:
-    """Fill mapped items, optionally narrowed and ordered by their IDs."""
+    """Fill mapped items, optionally narrowed, ordered, or selected by a hint."""
     all_matches = tuple(service.list_matches(app_id))
     if item_ids is None:
         matches = all_matches
@@ -63,6 +70,7 @@ def fill_for_app(
         actions,
         input_adapter,
         matched_items=len(matches),
+        account_hint=account_hint,
         before_input=before_input,
     )
 
@@ -74,9 +82,10 @@ def fill_selected_login(
     actions: Sequence[Action],
     input_adapter: InputAdapter,
     *,
+    account_hint: str | None = None,
     before_input: Callable[[], None] | None = None,
 ) -> FillResult:
-    """Fill one login only if it still matches the active application."""
+    """Fill one still-mapped login; its ID can resolve the E action."""
     matches = tuple(service.list_matches(app_id))
     summary = next((item for item in matches if item.id == item_id), None)
     if summary is None:
@@ -88,6 +97,7 @@ def fill_selected_login(
         actions,
         input_adapter,
         matched_items=len(matches),
+        account_hint=account_hint,
         before_input=before_input,
     )
 
@@ -100,29 +110,45 @@ def _fill_matches(
     input_adapter: InputAdapter,
     *,
     matched_items: int,
+    account_hint: str | None,
     before_input: Callable[[], None] | None,
 ) -> FillResult:
-    groups = group_account_actions(actions, len(matches))
+    hinted_account_index = (
+        _resolve_account_hint(matches, account_hint)
+        if account_hint is not None and account_hint.strip() and Action.HINT in actions
+        else None
+    )
+    groups = group_account_actions(
+        actions,
+        len(matches),
+        hinted_account_index=hinted_account_index,
+    )
     selected_items = 0
     input_operations = 0
 
     for group in groups:
         summary = matches[group.account_index]
+        needs_password = _needs_password(group.actions)
         credentials = (
-            service.get_login(app_id, summary.id)
-            if _needs_password(group.actions)
+            service.get_login(app_id, summary.id, verified_summary=summary)
+            if needs_password
             else LoginCredentials(summary.id, username=summary.username)
         )
 
         def get_totp(item_id: str = summary.id) -> str:
             return service.get_totp(app_id, item_id)
 
+        has_totp = (
+            bool(credentials.totp and credentials.totp.strip())
+            if needs_password
+            else summary.has_totp is not False
+        )
         try:
             input_operations += execute_fill_actions(
                 credentials,
                 group.actions,
                 input_adapter,
-                totp_provider=get_totp,
+                totp_provider=get_totp if has_totp else None,
                 before_input=before_input,
             )
             selected_items += 1
@@ -142,8 +168,28 @@ def _fill_matches(
     return result
 
 
+def _resolve_account_hint(matches: Sequence[LoginSummary], account_hint: str) -> int:
+    """Resolve an explicit account name, username, or item ID without guessing."""
+    normalized_hint = account_hint.strip().casefold()
+    candidates = [
+        index
+        for index, summary in enumerate(matches)
+        if normalized_hint
+        in {
+            summary.id.casefold(),
+            summary.name.strip().casefold(),
+            summary.username.strip().casefold(),
+        }
+    ]
+    if not candidates:
+        raise ValueError("No mapped login matches the account hint")
+    if len(candidates) > 1:
+        raise ValueError("The account hint matches multiple mapped logins")
+    return candidates[0]
+
+
 def _needs_password(actions: Sequence[Action]) -> bool:
-    """Fetch a full item only if a selected password will be emitted."""
+    """Decrypt a full login only if a selected password will be emitted."""
     selected_password = False
     for action in actions:
         if action is Action.PASSWORD:

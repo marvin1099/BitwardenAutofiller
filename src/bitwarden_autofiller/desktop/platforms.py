@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ from bitwarden_autofiller.desktop.wayland_session import (
     connect_portal_with_restore_token,
 )
 from bitwarden_autofiller.filling.execution import InputAdapter
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class InputBackendError(RuntimeError):
@@ -35,7 +38,7 @@ class WaylandInputAdapter:
     ) -> None:
         eitype = _load_eitype()
         try:
-            self._typer: Any = connect_portal_with_restore_token(
+            self._typer: Any | None = connect_portal_with_restore_token(
                 eitype.EiType.connect_portal_with_token
             )
         except PortalRestoreTokenError as error:
@@ -46,21 +49,23 @@ class WaylandInputAdapter:
             raise InputBackendError(
                 "Could not obtain Wayland input permission from the desktop portal"
             ) from error
+        _LOGGER.info("Wayland Remote Desktop input session opened")
         self._clipboard_copy = clipboard_copy or _copy_to_system_clipboard
         self._clipboard_cleanup = clipboard_cleanup
 
     def type_text(self, text: str) -> None:
+        typer = self._require_typer()
         for character in text:
             try:
-                self._typer.type_text(character)
+                typer.type_text(character)
             except Exception as error:
                 if not _is_character_missing_from_keymap(error):
                     raise InputBackendError("Wayland text input failed") from error
                 # Paste only this character, then keep using eitype for the
                 # remaining characters it can represent in the active keymap.
-                self._paste_text(character)
+                self._paste_text(typer, character)
 
-    def _paste_text(self, text: str) -> None:
+    def _paste_text(self, typer: Any, text: str) -> None:
         clipboard_process: subprocess.Popen[str] | None = None
         callback_clipboard = False
         cleanup_attempted = False
@@ -69,12 +74,12 @@ class WaylandInputAdapter:
             callback_clipboard = (
                 clipboard_process is None and self._clipboard_cleanup is not None
             )
-            self._typer.hold_modifier("ctrl")
+            typer.hold_modifier("ctrl")
             try:
                 # Use eitype's active-keymap mapping for the paste shortcut.
-                self._typer.type_text("v")
+                typer.type_text("v")
             finally:
-                self._typer.release_modifiers()
+                typer.release_modifiers()
             if clipboard_process is not None:
                 _finish_wl_copy_once(clipboard_process)
             elif callback_clipboard and self._clipboard_cleanup is not None:
@@ -103,7 +108,7 @@ class WaylandInputAdapter:
 
     def press_key(self, key: str) -> None:
         try:
-            self._typer.press_key(key)
+            self._require_typer().press_key(key)
         except Exception as error:
             raise InputBackendError("Wayland key input failed") from error
 
@@ -111,9 +116,23 @@ class WaylandInputAdapter:
         self._clipboard_copy(text)
 
     def close(self) -> None:
-        close = getattr(self._typer, "close", None)
+        typer, self._typer = self._typer, None
+        if typer is None:
+            return
+        close = getattr(typer, "close", None)
         if callable(close):
-            close()
+            try:
+                close()
+            except Exception as error:
+                raise InputBackendError(
+                    "Could not close the Wayland input session"
+                ) from error
+        _LOGGER.info("Wayland Remote Desktop input session closed")
+
+    def _require_typer(self) -> Any:
+        if self._typer is None:
+            raise InputBackendError("Wayland input session is closed")
+        return self._typer
 
 
 def _load_eitype() -> Any:
@@ -200,8 +219,9 @@ class LazyInputAdapter:
         self._get_adapter().copy_text(text)
 
     def close(self) -> None:
-        if self._adapter is not None:
-            close = getattr(self._adapter, "close", None)
+        adapter, self._adapter = self._adapter, None
+        if adapter is not None:
+            close = getattr(adapter, "close", None)
             if callable(close):
                 close()
 

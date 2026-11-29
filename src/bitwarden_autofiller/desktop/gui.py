@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import signal
 import sys
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -59,7 +61,9 @@ from bitwarden_autofiller.desktop.platforms import (
     create_input_adapter,
 )
 from bitwarden_autofiller.filling.actions import (
+    DEFAULT_ACTION_TEXT,
     DEFAULT_ACTIONS,
+    LEGACY_DEFAULT_ACTION_TEXT,
     Action,
     parse_action_sequence,
 )
@@ -201,6 +205,7 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._settings = settings or QSettings("BitwardenAutofiller", "DesktopClient")
         self._cli_factory = cli_factory
         self._service: VaultService | None = None
+        self._input_adapter: LazyInputAdapter | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="bitwarden-autofiller"
         )
@@ -215,12 +220,14 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._pending_fill_app_id: str | None = None
         self._pending_fill_account_ids: tuple[str, ...] | None = None
         self._pending_app_detection = False
+        self._select_target_after_sync = False
         self._temporary_clipboard_text: str | None = None
         self._temporary_clipboard_token: str | None = None
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(1000)
         self._countdown_timer.timeout.connect(self._countdown_tick)
         self._countdown = 0
+        self._fill_countdown_started_at: float | None = None
 
         self.setWindowTitle("Bitwarden Autofiller")
         icon_path = Path(__file__).with_name("fillericon.png")
@@ -431,11 +438,12 @@ class BitwardenAutofillerWindow(QMainWindow):
         )
         advanced_form.addRow("Active-app PID command", self.active_app_command_edit)
         advanced_form.addRow(self.allow_unverified_target_check)
-        self.actions_edit = QLineEdit("C14724635")
+        self.actions_edit = QLineEdit(DEFAULT_ACTION_TEXT)
         self.actions_edit.setObjectName("fillActionsEdit")
         self.actions_edit.setToolTip(
             "1=username, 2=password, 3=current TOTP, 4=type, 5=copy, "
-            "6=Enter, 7=Tab, A/B=next/previous, C/D=first/last login"
+            "6=Enter, 7=Tab, A/B=next/previous, C/D=first/last login, "
+            "E=account matching the optional account hint"
         )
         self.prefer_uri_profile_check = QCheckBox(
             "Use account URI actions when available"
@@ -530,7 +538,10 @@ class BitwardenAutofillerWindow(QMainWindow):
             self.bw_system_ca_check.setChecked(
                 str(use_system_ca).casefold() not in {"0", "false", "no"}
             )
-        self.actions_edit.setText(str(self._settings.value("actions", "C14724635")))
+        actions = str(self._settings.value("actions", DEFAULT_ACTION_TEXT))
+        if actions.strip().upper() == LEGACY_DEFAULT_ACTION_TEXT:
+            actions = DEFAULT_ACTION_TEXT
+        self.actions_edit.setText(actions)
         self.bw_path_edit.setText(str(self._settings.value("bw_path", "bw")))
         prefer_profile = self._settings.value("prefer_uri_profile", True)
         if isinstance(prefer_profile, bool):
@@ -584,12 +595,17 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._start_worker(connect, self._connected)
 
     def _connected(self, service: VaultService) -> None:
+        self._close_input_adapter()
         if self._service is not None:
             self._service.close()
         self._service = service
-        self.status_label.setText("Connected. Detect or enter the target app ID.")
+        self._matches = ()
+        self._loaded_app_id = None
+        self._clear_account_rows()
+        self._select_target_after_sync = True
+        self.status_label.setText("Connected. Synchronizing the vault…")
         self._set_busy(False)
-        self._select_target_after_connection()
+        self._sync_vault()
 
     def _sync_vault(self) -> None:
         if self._busy:
@@ -599,17 +615,24 @@ class BitwardenAutofillerWindow(QMainWindow):
             self.status_label.setText("Connect to the vault before syncing.")
             return
 
+        _LOGGER.info("Vault sync requested")
         self.status_label.setText("Synchronizing vault with Bitwarden…")
         self._set_busy(True)
         self._start_worker(service.sync, self._vault_synced)
 
     def _vault_synced(self, _result: Any) -> None:
+        select_target = self._select_target_after_sync
+        self._select_target_after_sync = False
         self._last_sync_at = datetime.now(UTC).astimezone()
         self._settings.setValue("last_sync_at", self._last_sync_at.isoformat())
         self._settings.sync()
         self._update_last_sync_label()
         self._show_page("accounts")
         if not self.app_id_edit.text().strip():
+            if select_target:
+                self._set_busy(False)
+                self._select_target_after_connection()
+                return
             self.status_label.setText(
                 "Vault synced. Enter an application ID to load mapped accounts."
             )
@@ -658,6 +681,7 @@ class BitwardenAutofillerWindow(QMainWindow):
         if self._busy:
             return
         self._pending_app_detection = True
+        self._fill_countdown_started_at = None
         self._countdown = max(APP_DETECTION_MINIMUM_SECONDS, self.delay_spin.value())
         self._set_busy(True)
         self.status_label.setText(
@@ -839,6 +863,7 @@ class BitwardenAutofillerWindow(QMainWindow):
             self.status_label.setText("Copied the mapping URI to the clipboard.")
 
     def _disconnect_from_vault(self) -> None:
+        self._close_input_adapter()
         if self._service is not None:
             self._service.close()
             self._service = None
@@ -851,6 +876,7 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._refresh_buttons()
 
     def _start_fill_countdown(self) -> None:
+        _LOGGER.info("Fill now button clicked")
         if self._service is None:
             self.status_label.setText("Connect to the vault first.")
             return
@@ -927,9 +953,13 @@ class BitwardenAutofillerWindow(QMainWindow):
             tuple(account_ids) if account_ids is not None else None
         )
         self._countdown = self.delay_spin.value()
+        _LOGGER.info("Autofill countdown requested: %d second(s)", self._countdown)
         if not self._countdown:
+            self._fill_countdown_started_at = None
+            _LOGGER.info("Autofill countdown skipped (zero delay)")
             self._begin_fill(actions, item_id, app_id)
             return
+        self._fill_countdown_started_at = time.monotonic()
         self._set_busy(True)
         self.status_label.setText(
             (
@@ -947,9 +977,17 @@ class BitwardenAutofillerWindow(QMainWindow):
             self._countdown_timer.stop()
             if self._pending_app_detection:
                 self._pending_app_detection = False
+                self._fill_countdown_started_at = None
                 self._set_busy(False)
                 self._detect_current_app_now()
                 return
+            started_at = self._fill_countdown_started_at
+            self._fill_countdown_started_at = None
+            if started_at is not None:
+                _LOGGER.info(
+                    "Autofill wait timer finished after %.3f second(s)",
+                    time.monotonic() - started_at,
+                )
             actions = self._pending_fill_actions
             app_id = self._pending_fill_app_id
             item_id = self._pending_fill_item_id
@@ -1009,14 +1047,16 @@ class BitwardenAutofillerWindow(QMainWindow):
             active_app_command=self.active_app_command_edit.text().strip() or None,
             allow_unverified=self.allow_unverified_target_check.isChecked(),
         )
-
-        def fill() -> _FillOutcome:
-            adapter = LazyInputAdapter(
+        if self._input_adapter is None:
+            self._input_adapter = LazyInputAdapter(
                 lambda: create_input_adapter(
                     clipboard_copy=self._copy_to_clipboard_from_worker,
                     clipboard_cleanup=self._clear_input_clipboard_from_worker,
                 )
             )
+        adapter = self._input_adapter
+
+        def fill() -> _FillOutcome:
             try:
                 if item_id is not None:
                     result = fill_selected_login(
@@ -1025,6 +1065,7 @@ class BitwardenAutofillerWindow(QMainWindow):
                         item_id,
                         actions,
                         adapter,
+                        account_hint=item_id,
                         before_input=verifier.verify,
                     )
                 else:
@@ -1037,10 +1078,14 @@ class BitwardenAutofillerWindow(QMainWindow):
                         before_input=verifier.verify,
                     )
                 return _FillOutcome(result, verifier.unverified)
-            finally:
-                close = getattr(adapter, "close", None)
-                if callable(close):
-                    close()
+            except Exception:
+                try:
+                    adapter.close()
+                except Exception as error:
+                    _LOGGER.warning(
+                        "Input adapter cleanup failed (%s)", type(error).__name__
+                    )
+                raise
 
         self._start_worker(fill, self._fill_completed)
 
@@ -1051,6 +1096,8 @@ class BitwardenAutofillerWindow(QMainWindow):
         return resolve_app_id(value)
 
     def _account_action_requested(self, item_id: str, action: str) -> None:
+        if action == "autofill":
+            _LOGGER.info("Account Autofill button clicked")
         service = self._service
         if service is None:
             self.status_label.setText("Connect to the vault before using an account.")
@@ -1068,6 +1115,9 @@ class BitwardenAutofillerWindow(QMainWindow):
             self.status_label.setText(
                 "That account is no longer in the current mapping."
             )
+            return
+        if action == "copy_totp" and summary.has_totp is False:
+            self.status_label.setText("The selected login has no TOTP configured.")
             return
         if action == "autofill":
             try:
@@ -1161,9 +1211,19 @@ class BitwardenAutofillerWindow(QMainWindow):
     @Slot(str)
     def _operation_failed(self, message: str) -> None:
         self._active_future = None
+        self._select_target_after_sync = False
         self.status_label.setText(message)
         self.allow_unverified_target_check.setChecked(False)
         self._set_busy(False)
+
+    def _close_input_adapter(self) -> None:
+        adapter, self._input_adapter = self._input_adapter, None
+        if adapter is None:
+            return
+        try:
+            adapter.close()
+        except Exception as error:
+            _LOGGER.warning("Input adapter cleanup failed (%s)", type(error).__name__)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -1276,6 +1336,7 @@ class BitwardenAutofillerWindow(QMainWindow):
             event.ignore()
             return
         self._countdown_timer.stop()
+        self._close_input_adapter()
         if self._service is not None:
             self._service.close()
             self._service = None
@@ -1307,7 +1368,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     app.setApplicationName("Bitwarden Autofiller")
     window = BitwardenAutofillerWindow()
     window.show()
-    return app.exec()
+
+    interrupt_requested = False
+
+    def handle_interrupt(_signum: int, _frame: object) -> None:
+        nonlocal interrupt_requested
+        interrupt_requested = True
+
+    def check_interrupt() -> None:
+        nonlocal interrupt_requested
+        if not interrupt_requested:
+            return
+        interrupt_requested = False
+        if window.close():
+            app.quit()
+
+    # A periodic Python callback lets CPython dispatch SIGINT while Qt's event
+    # loop is running in native code.
+    interrupt_timer = QTimer(app)
+    interrupt_timer.setInterval(100)
+    interrupt_timer.timeout.connect(check_interrupt)
+    previous_sigint_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, handle_interrupt)
+    try:
+        interrupt_timer.start()
+        return app.exec()
+    finally:
+        interrupt_timer.stop()
+        signal.signal(signal.SIGINT, previous_sigint_handler)
 
 
 if __name__ == "__main__":

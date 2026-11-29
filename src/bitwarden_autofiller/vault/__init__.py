@@ -1,1 +1,1 @@
-"""Bitwarden CLI integration and on-demand vault services."""
+"""Bitwarden CLI integration and encrypted in-memory vault services."""

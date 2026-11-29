@@ -21,6 +21,7 @@ class Action(StrEnum):
     PREVIOUS = "B"
     FIRST = "C"
     LAST = "D"
+    HINT = "E"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,27 +48,47 @@ def parse_action_sequence(value: str) -> tuple[Action, ...]:
     return tuple(actions)
 
 
-DEFAULT_ACTIONS = parse_action_sequence("C14724635")
+DEFAULT_ACTION_TEXT = "CE14724635"
+LEGACY_DEFAULT_ACTION_TEXT = "C14724635"
+DEFAULT_ACTIONS = parse_action_sequence(DEFAULT_ACTION_TEXT)
 
 
 def group_account_actions(
-    actions: Sequence[Action], account_count: int
+    actions: Sequence[Action],
+    account_count: int,
+    *,
+    hinted_account_index: int | None = None,
 ) -> tuple[AccountActionGroup, ...]:
     """Partition an action sequence around account navigation commands.
 
     Selection begins at the first matching login. A/B move cyclically through
-    the matches, while C/D select the first/last one. Navigation closes the
+    the matches, C/D select the first/last one, and E selects the hinted match
+    when one is available. Without a hint, E is ignored. Navigation closes the
     pending action group, so later actions can be applied to another login.
     """
     if account_count < 0:
         raise ValueError("Account count cannot be negative")
     if account_count == 0:
         return ()
+    if (
+        hinted_account_index is not None
+        and not 0 <= hinted_account_index < account_count
+    ):
+        raise ValueError("Hinted account index is out of range")
 
     selected = 0
     pending: list[Action] = []
     groups: list[AccountActionGroup] = []
     for action in actions:
+        if action is Action.HINT:
+            if hinted_account_index is None:
+                continue
+            if pending:
+                groups.append(AccountActionGroup(selected, tuple(pending)))
+                pending.clear()
+            selected = hinted_account_index
+            continue
+
         if action not in {
             Action.NEXT,
             Action.PREVIOUS,

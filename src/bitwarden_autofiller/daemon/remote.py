@@ -31,18 +31,37 @@ class RemoteVaultService:
             name = item.get("name")
             username = item.get("username", "")
             uris = item.get("uris", ())
+            has_totp = item.get("has_totp")
             if (
                 not isinstance(item_id, str)
                 or not isinstance(name, str)
                 or not isinstance(username, str)
                 or not isinstance(uris, (tuple, list))
                 or not all(isinstance(uri, str) for uri in uris)
+                or (has_totp is not None and not isinstance(has_totp, bool))
             ):
                 raise DaemonRequestError("Daemon returned an invalid match record")
-            summaries.append(LoginSummary(item_id, name, username, tuple(uris)))
+            summaries.append(
+                LoginSummary(
+                    item_id,
+                    name,
+                    username,
+                    tuple(uris),
+                    has_totp=has_totp,
+                )
+            )
         return tuple(summaries)
 
-    def get_login(self, app_id: str, item_id: str) -> LoginCredentials:
+    def get_login(
+        self,
+        app_id: str,
+        item_id: str,
+        *,
+        verified_summary: LoginSummary | None = None,
+    ) -> LoginCredentials:
+        # The daemon validates mappings against its own current vault state.
+        # Do not trust client-provided summaries as an authorization shortcut.
+        del verified_summary
         response = self._client.request("get_login", app_id=app_id, item_id=item_id)
         if not isinstance(response, dict):
             raise DaemonRequestError("Daemon returned an invalid login record")
@@ -58,7 +77,7 @@ class RemoteVaultService:
 
     def get_totp(self, app_id: str, item_id: str) -> str:
         response = self._client.request("get_totp", app_id=app_id, item_id=item_id)
-        if not isinstance(response, str) or not response:
+        if not isinstance(response, str):
             raise DaemonRequestError("Daemon returned no TOTP for the selected login")
         return response
 

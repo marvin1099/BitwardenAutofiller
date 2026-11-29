@@ -33,7 +33,11 @@ from bitwarden_autofiller.desktop.platforms import (
     LazyInputAdapter,
     create_input_adapter,
 )
-from bitwarden_autofiller.filling.actions import DEFAULT_ACTIONS, parse_action_sequence
+from bitwarden_autofiller.filling.actions import (
+    DEFAULT_ACTION_TEXT,
+    DEFAULT_ACTIONS,
+    parse_action_sequence,
+)
 from bitwarden_autofiller.filling.execution import PartialFillError
 from bitwarden_autofiller.filling.workflow import (
     FillService,
@@ -89,7 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--actions",
-        help=("Override the mapped URI profile; defaults to that profile or C14724635"),
+        help=(
+            "Override the mapped URI profile; defaults to that profile or "
+            f"{DEFAULT_ACTION_TEXT}"
+        ),
+    )
+    parser.add_argument(
+        "--account-hint",
+        help=(
+            "Account name, username, or Bitwarden item ID selected by action E "
+            "(exact, case-insensitive match)"
+        ),
     )
     parser.add_argument(
         "--generate-uri",
@@ -129,7 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Trusted CA certificate for a remote TLS daemon",
     )
     parser.add_argument(
-        "--sync", action="store_true", help="Sync the vault before filling"
+        "--sync",
+        action="store_true",
+        help="Refresh a daemon's vault; local CLI always syncs before filling",
     )
     parser.add_argument(
         "--delay",
@@ -148,7 +164,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.epilog = (
         "Actions: 1=username, 2=password, 3=current TOTP, 4=type, 5=copy, "
-        "6=Enter, 7=Tab, A=next match, B=previous, C=first, D=last. "
+        "6=Enter, 7=Tab, A=next match, B=previous, C=first, D=last, "
+        "E=select the account matching --account-hint. "
         "The master password is prompted securely and is never accepted as an argument."
     )
     return parser
@@ -210,7 +227,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 email=args.email,
             )
         try:
-            if args.sync:
+            # Local one-shot use has a fresh service and must warm its cache.
+            # Daemons warm their cache at startup; only refresh them on request.
+            if not args.daemon_host or args.sync:
                 service.sync()
             if app_id is None:
                 print(
@@ -256,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         app_id,
                         actions,
                         adapter,
+                        account_hint=args.account_hint,
                         before_input=verifier.verify,
                     )
                 else:
@@ -266,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             app_id,
                             DEFAULT_ACTIONS,
                             adapter,
+                            account_hint=args.account_hint,
                             before_input=verifier.verify,
                         )
                     else:
@@ -275,6 +296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             matches[0].id,
                             profile_actions,
                             adapter,
+                            account_hint=args.account_hint,
                             before_input=verifier.verify,
                         )
             finally:

@@ -103,6 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             email=args.email,
         )
         try:
+            service.sync()
             token = load_or_create_auth_token(args.token_file)
             daemon = AutofillDaemon(
                 service,

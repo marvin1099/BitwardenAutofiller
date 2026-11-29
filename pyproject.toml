@@ -11,6 +11,7 @@ license = "AGPL-3.0-or-later"
 requires-python = ">=3.12"
 authors = [{ name = "marvin1099" }]
 dependencies = [
+  "cryptography>=43.0",
   "platformdirs>=4.3",
 ]
 

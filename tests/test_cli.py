@@ -89,8 +89,10 @@ def setup_cli(
         _actions: Sequence[Action],
         input_adapter: InputAdapter,
         *,
+        account_hint: str | None = None,
         before_input: object = None,
     ) -> FillResult:
+        del account_hint
         if callable(before_input):
             before_input()
         input_adapter.type_text("test")
@@ -146,6 +148,49 @@ def test_cli_can_generate_a_profile_uri_without_vault_access(
     assert capsys.readouterr().out.strip() == "pcprocess://steam?actions=147"
 
 
+def test_cli_forwards_account_hint_for_the_hint_action(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_cli(monkeypatch)
+    hints: list[str | None] = []
+
+    def fill_with_hint(
+        _service: object,
+        _app_id: str,
+        _actions: Sequence[Action],
+        input_adapter: InputAdapter,
+        *,
+        account_hint: str | None = None,
+        before_input: object = None,
+    ) -> FillResult:
+        hints.append(account_hint)
+        if callable(before_input):
+            before_input()
+        input_adapter.type_text("test")
+        return FillResult(matched_items=1, selected_items=1, input_operations=1)
+
+    monkeypatch.setattr(cli, "fill_for_app", fill_with_hint)
+
+    assert (
+        cli.main(
+            [
+                "--app-id",
+                "steam",
+                "--actions",
+                "CE14",
+                "--account-hint",
+                "alice",
+                "--delay",
+                "0",
+            ]
+        )
+        == 0
+    )
+
+    assert hints == ["alice"]
+    assert "Completed 1 selected login" in capsys.readouterr().out
+
+
 def test_cli_fills_and_closes_service_and_input_adapter(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -157,7 +202,6 @@ def test_cli_fills_and_closes_service_and_input_adapter(
             "steam",
             "--delay",
             "0",
-            "--sync",
             "--email",
             "alice@example.test",
         ]
@@ -385,9 +429,10 @@ def test_cli_reports_when_a_fill_may_be_partial(
         _actions: Sequence[Action],
         _adapter: InputAdapter,
         *,
+        account_hint: str | None = None,
         before_input: object = None,
     ) -> FillResult:
-        del before_input
+        del account_hint, before_input
         raise PartialFillError(1, 1)
 
     monkeypatch.setattr(cli, "fill_for_app", partial_fill)
@@ -431,8 +476,10 @@ def test_cli_handles_unsafe_or_unavailable_input_without_echoing_secrets(
         _actions: Sequence[Action],
         adapter: InputAdapter,
         *,
+        account_hint: str | None = None,
         before_input: object = None,
     ) -> FillResult:
+        del account_hint
         if callable(before_input):
             before_input()
         adapter.type_text("trigger")
@@ -490,4 +537,5 @@ def test_cli_can_use_authenticated_remote_daemon(
 
     assert result == 0
     assert service.closed
+    assert not service.synced
     assert input_adapter.closed

@@ -100,7 +100,9 @@ account names, then use each account's
 **Autofill**, **Copy username**, **Copy password**, or **Copy TOTP** button. The
 GUI can also generate and copy a mapping URI from the app ID and action sequence.
 The master password field is masked, cleared immediately after connecting, and
-is never saved in settings.
+is never saved in settings. A successful connection automatically synchronizes
+the vault and loads a fresh in-memory snapshot; use **Sync vault** to refresh it
+later.
 
 ## Map a vault entry
 
@@ -134,25 +136,30 @@ profile, falling back to the default sequence for legacy URIs. An explicit
 
 ## Fill actions
 
-The default sequence is `C14724635`:
+The default sequence is `CE14724635`:
 
 | Code | Action |
 | --- | --- |
 | `1` | Select username |
 | `2` | Select password |
-| `3` | Fetch and select the current TOTP code |
+| `3` | Generate and select the current TOTP code when configured |
 | `4` | Type the selected value |
 | `5` | Copy the selected value to the clipboard |
 | `6` | Press Enter |
 | `7` | Press Tab |
 | `A` / `B` | Select the next / previous matching login |
 | `C` / `D` | Select the first / last matching login |
+| `E` | Select the account matching the optional account hint |
 
-For example, `C14724635` selects the first match, types the username, tabs,
-types the password, presses Enter, then copies a freshly requested TOTP code.
-Configure a different sequence with `--actions` or in the GUI. An account
-navigation code separates action groups; following actions apply to the
-selected match.
+For example, `CE14724635` selects the hinted account when one is specified,
+otherwise the first match; it types the username, tabs, types the password,
+presses Enter, then copies a current TOTP code if the login has TOTP configured.
+The GUI supplies the hint when you click a specific account. On the CLI, pass
+`--account-hint` with an exact, case-insensitive account name, username, or
+Bitwarden item ID. Without a hint, `E` does nothing, so `CAE14724635` behaves
+like `CA14724635`. Configure a different sequence with `--actions` or in the
+GUI. An account navigation code separates action groups; following actions
+apply to the selected match.
 
 ## Optional daemon mode
 
@@ -198,9 +205,13 @@ TLS.
 - Master passwords and Bitwarden session keys are passed to `bw` through
   environment variables, never process arguments.
 - The CLI error adapter does not echo raw subprocess output.
-- Listing a vault produces summary objects only. A full login is fetched only
-  when the selected action will emit its password; TOTP is fetched only when
-  requested. The full vault is not cached.
+- Connecting or using **Sync vault** refreshes the full Bitwarden item list.
+  Login names and credential values (usernames, passwords, and TOTP seeds) are
+  kept in an AES-GCM-encrypted in-memory cache; item IDs and app-matching URIs
+  remain available as metadata. Matching names/usernames are decrypted for the
+  GUI account list and the selected login is decrypted for a fill. The
+  per-process encryption key is also held in memory, so this reduces plaintext
+  retention but is not protection against same-user memory inspection.
 - The local daemon uses a random owner-only token and constant-time token
   comparison. Remote daemon binds require TLS.
 - Wayland input uses the XDG Remote Desktop portal via `eitype`; the compositor
@@ -223,7 +234,7 @@ TLS.
 The `src/bitwarden_autofiller` package is organized by responsibility:
 
 - `vault/` contains Bitwarden CLI access, vault item parsing, authentication,
-  and on-demand vault services.
+  and the encrypted in-memory vault cache.
 - `filling/` contains app matching, fill actions, and workflow orchestration.
 - `daemon/` contains the authenticated client/server protocol and token handling.
 - `desktop/` contains the GUI and desktop-specific app/input adapters.

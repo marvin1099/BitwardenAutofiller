@@ -19,6 +19,8 @@ class LoginSummary:
     name: str
     username: str = field(repr=False)
     uris: tuple[str, ...] = ()
+    # None means the source did not expose TOTP availability metadata.
+    has_totp: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +32,7 @@ class LoginCredentials:
     password: str | None = field(default=None, repr=False)
     totp: str | None = field(default=None, repr=False)
     uris: tuple[str, ...] = ()
+    name: str | None = field(default=None, repr=False)
 
 
 def matching_logins(
@@ -47,19 +50,14 @@ def matching_logins(
     )
 
 
-def summaries_from_response(response: Any) -> tuple[LoginSummary, ...]:
+def summaries_from_response(
+    response: Any, *, include_private_fields: bool = True
+) -> tuple[LoginSummary, ...]:
     """Convert a Bitwarden CLI list response without retaining password fields."""
-    payload = response
-    if isinstance(payload, dict) and payload.get("success") is False:
-        raise ValueError("Bitwarden CLI failed to list items")
-
-    while isinstance(payload, dict) and "data" in payload:
-        payload = payload["data"]
-    if not isinstance(payload, list):
-        raise ValueError("Bitwarden CLI returned an unexpected items response")
+    items = items_from_response(response)
 
     summaries: list[LoginSummary] = []
-    for item in payload:
+    for item in items:
         if not isinstance(item, dict) or item.get("type") not in (None, 1):
             continue
         login = item.get("login")
@@ -74,15 +72,42 @@ def summaries_from_response(response: Any) -> tuple[LoginSummary, ...]:
             for uri in raw_uris
             if isinstance(uri, dict) and isinstance(uri.get("uri"), str)
         )
+        raw_totp = login.get("totp")
+        if "totp" not in login:
+            has_totp = None
+        elif isinstance(raw_totp, str):
+            has_totp = bool(raw_totp.strip())
+        else:
+            has_totp = bool(raw_totp)
         summaries.append(
             LoginSummary(
                 id=item_id,
-                name=str(item.get("name") or "Unnamed login"),
-                username=str(login.get("username") or ""),
+                name=(
+                    str(item.get("name") or "Unnamed login")
+                    if include_private_fields
+                    else ""
+                ),
+                username=(
+                    str(login.get("username") or "") if include_private_fields else ""
+                ),
                 uris=uris,
+                has_totp=has_totp,
             )
         )
     return tuple(summaries)
+
+
+def items_from_response(response: Any) -> tuple[dict[str, Any], ...]:
+    """Unwrap a full ``bw list items`` response."""
+    payload = response
+    if isinstance(payload, dict) and payload.get("success") is False:
+        raise ValueError("Bitwarden CLI failed to list items")
+
+    while isinstance(payload, dict) and "data" in payload:
+        payload = payload["data"]
+    if not isinstance(payload, list):
+        raise ValueError("Bitwarden CLI returned an unexpected items response")
+    return tuple(item for item in payload if isinstance(item, dict))
 
 
 def credentials_from_response(response: Any) -> LoginCredentials:
@@ -107,6 +132,7 @@ def credentials_from_response(response: Any) -> LoginCredentials:
         password=_optional_string(login.get("password")),
         totp=_optional_string(login.get("totp")),
         uris=_uri_values(login.get("uris")),
+        name=str(payload.get("name") or "Unnamed login"),
     )
 
 

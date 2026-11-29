@@ -20,6 +20,7 @@ class FakeDaemonClient:
                     "name": "Steam",
                     "username": "alice",
                     "uris": ["pcprocess://steam"],
+                    "has_totp": True,
                 }
             ]
         if command == "get_login":
@@ -39,7 +40,13 @@ def test_remote_service_adapts_daemon_models_and_operations() -> None:
     service = RemoteVaultService(client)
 
     assert service.list_matches("steam") == (
-        LoginSummary("steam-login", "Steam", "alice", ("pcprocess://steam",)),
+        LoginSummary(
+            "steam-login",
+            "Steam",
+            "alice",
+            ("pcprocess://steam",),
+            has_totp=True,
+        ),
     )
     assert service.get_login("steam", "steam-login") == LoginCredentials(
         "steam-login",
@@ -59,9 +66,42 @@ def test_remote_service_adapts_daemon_models_and_operations() -> None:
     ]
 
 
+def test_remote_service_accepts_legacy_matches_without_totp_metadata() -> None:
+    class LegacyClient:
+        def request(self, command: str, **arguments: Any) -> Any:
+            assert command == "list_matches"
+            return [
+                {
+                    "id": "steam-login",
+                    "name": "Steam",
+                    "username": "alice",
+                    "uris": ["pcprocess://steam"],
+                }
+            ]
+
+    matches = RemoteVaultService(LegacyClient()).list_matches("steam")
+
+    assert len(matches) == 1
+    assert matches[0].has_totp is None
+
+
+def test_remote_service_preserves_empty_totp_for_unconfigured_item() -> None:
+    class EmptyTotpClient:
+        def request(self, command: str, **arguments: Any) -> Any:
+            assert command == "get_totp"
+            return ""
+
+    assert RemoteVaultService(EmptyTotpClient()).get_totp("steam", "steam-login") == ""
+
+
 @pytest.mark.parametrize(
     "response",
-    [None, {"id": 3}, {"id": "steam-login", "uris": [4]}],
+    [
+        None,
+        {"id": 3},
+        {"id": "steam-login", "uris": [4]},
+        {"id": "steam-login", "has_totp": "true"},
+    ],
 )
 def test_remote_service_rejects_malformed_match_records(response: Any) -> None:
     class MalformedClient:
