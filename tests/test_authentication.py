@@ -24,6 +24,9 @@ class FakeBitwardenCLI:
     def command(self, arguments: list[str], *, session_key: str) -> dict[str, Any]:
         raise AssertionError(f"Unexpected vault command: {arguments!r}")
 
+    def raw_command(self, arguments: list[str], *, session_key: str) -> str:
+        raise AssertionError(f"Unexpected raw command: {arguments!r}")
+
     def unlock(self, password: str) -> str:
         self.unlock_password = password
         return "session-from-unlock"
