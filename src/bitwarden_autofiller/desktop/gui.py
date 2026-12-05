@@ -1217,6 +1217,10 @@ class BitwardenAutofillerWindow(QMainWindow):
         self._set_busy(False)
 
     def _close_input_adapter(self) -> None:
+        # Closing on the Qt main thread is safe: eitype permits using a
+        # session from a thread other than the one that created it, as long
+        # as no two threads touch it at the same time (the GIL serializes
+        # calls), and the fill worker has finished before this runs.
         adapter, self._input_adapter = self._input_adapter, None
         if adapter is None:
             return

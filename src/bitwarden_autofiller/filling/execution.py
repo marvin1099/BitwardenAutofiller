@@ -85,7 +85,17 @@ def execute_fill_actions(
         elif action is Action.PASSWORD:
             selected_value = credentials.password
         elif action is Action.TOTP:
-            selected_value = totp_provider() if totp_provider is not None else None
+            if totp_provider is not None:
+                try:
+                    selected_value = totp_provider()
+                except Exception as error:
+                    # A failing TOTP fetch after earlier input operations must
+                    # still report that earlier fields may have changed.
+                    if performed:
+                        raise PartialFillError(performed, attempted) from error
+                    raise
+            else:
+                selected_value = None
         elif action is Action.HINT:
             # Hints select accounts before execution; reaching this branch
             # means the action was not partitioned by group_account_actions.

@@ -131,6 +131,42 @@ def test_clipboard_copy_does_not_require_active_window_verification() -> None:
     assert input_adapter.operations == [("copy", "alice")]
 
 
+def test_totp_fetch_failure_after_input_reports_partial_fill() -> None:
+    input_adapter = RecordingInput()
+
+    def failing_totp() -> str:
+        raise RuntimeError("bw unavailable")
+
+    with pytest.raises(PartialFillError) as raised:
+        execute_fill_actions(
+            LoginCredentials("login-1", username="alice", totp="otpauth://secret"),
+            parse_action_sequence("14365"),
+            input_adapter,
+            totp_provider=failing_totp,
+        )
+
+    assert raised.value.completed_operations == 1
+    assert "Earlier fields" in str(raised.value)
+    assert input_adapter.operations == [("type", "alice")]
+
+
+def test_totp_fetch_failure_without_input_propagates_directly() -> None:
+    input_adapter = RecordingInput()
+
+    def failing_totp() -> str:
+        raise RuntimeError("bw unavailable")
+
+    with pytest.raises(RuntimeError, match="bw unavailable"):
+        execute_fill_actions(
+            LoginCredentials("login-1", totp="otpauth://secret"),
+            parse_action_sequence("1365"),
+            input_adapter,
+            totp_provider=failing_totp,
+        )
+
+    assert input_adapter.operations == []
+
+
 def test_lazy_input_backend_is_prepared_before_focus_verification() -> None:
     events: list[str] = []
 

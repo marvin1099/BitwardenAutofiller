@@ -2,7 +2,9 @@ import threading
 
 import pytest
 
+from bitwarden_autofiller.filling import workflow
 from bitwarden_autofiller.filling.actions import parse_action_sequence
+from bitwarden_autofiller.filling.execution import PartialFillError
 from bitwarden_autofiller.filling.workflow import fill_for_app, fill_selected_login
 from bitwarden_autofiller.vault.items import LoginCredentials, LoginSummary
 
@@ -311,10 +313,51 @@ def test_totp_fetch_failure_propagates_from_the_totp_action() -> None:
     service.get_totp = failing_get_totp  # type: ignore[method-assign]
     input_adapter = FakeInput()
 
-    with pytest.raises(ValueError, match="totp fetch failed"):
+    with pytest.raises(PartialFillError, match="may have changed") as raised:
         fill_for_app(service, "app", parse_action_sequence("14365"), input_adapter)
 
+    assert isinstance(raised.value.__cause__, ValueError)
     assert input_adapter.operations == [("type", "alice")]
+
+
+def test_background_totp_fetch_blocks_only_when_consumed() -> None:
+    release = threading.Event()
+
+    def slow_fetch() -> str:
+        assert release.wait(timeout=5)
+        return "654321"
+
+    fetch = workflow._BackgroundTotpFetch(slow_fetch)
+
+    assert not fetch.completed.wait(timeout=0.1)
+    release.set()
+    assert fetch.result() == "654321"
+    assert fetch.completed.is_set()
+
+
+def test_background_totp_fetch_replays_errors_from_result() -> None:
+    fetch = workflow._BackgroundTotpFetch(
+        lambda: (_ for _ in ()).throw(ValueError("totp fetch failed"))
+    )
+
+    assert fetch.completed.wait(timeout=5)
+    with pytest.raises(ValueError, match="totp fetch failed"):
+        fetch.result()
+
+
+def test_unobserved_background_totp_fetch_never_hits_threading_excepthook() -> None:
+    recorded: list[object] = []
+    original_excepthook = threading.excepthook
+    threading.excepthook = lambda args: recorded.append(args)
+    try:
+        fetch = workflow._BackgroundTotpFetch(
+            lambda: (_ for _ in ()).throw(ValueError("unobserved failure"))
+        )
+        assert fetch.completed.wait(timeout=5)
+    finally:
+        threading.excepthook = original_excepthook
+
+    assert recorded == []
 
 
 def test_workflow_skips_totp_only_profile_when_summary_says_it_is_missing() -> None:

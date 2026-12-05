@@ -1,5 +1,6 @@
 import subprocess
 from ctypes import RTLD_GLOBAL
+from importlib import util
 from types import SimpleNamespace
 
 import pytest
@@ -129,6 +130,16 @@ def test_diagnostics_report_missing_wayland_dependencies_without_input(
         "resolve_active_window_identity",
         lambda **_: (_ for _ in ()).throw(ActiveApplicationUnavailable("not detected")),
     )
+    # The environment may have the optional desktop extra installed; force
+    # the clipboard probe to report it as missing for this scenario.
+    real_find_spec = util.find_spec
+
+    def no_pyperclip(name: str) -> object | None:
+        if name == "pyperclip":
+            return None
+        return real_find_spec(name)
+
+    monkeypatch.setattr(diagnostics, "util", SimpleNamespace(find_spec=no_pyperclip))
 
     report = diagnostics.collect_diagnostics()
 

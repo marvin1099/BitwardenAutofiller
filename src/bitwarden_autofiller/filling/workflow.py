@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Protocol
+from functools import partial
+from typing import Protocol, cast
 
 from bitwarden_autofiller.filling.actions import Action, group_account_actions
 from bitwarden_autofiller.filling.execution import (
@@ -20,6 +21,42 @@ from bitwarden_autofiller.vault.items import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _BackgroundTotpFetch:
+    """Fetch a TOTP on a daemon thread, in parallel with earlier actions.
+
+    Errors are only surfaced through :meth:`result`; a fill that aborts
+    before consuming the fetch leaves no thread that could block interpreter
+    exit.
+    """
+
+    def __init__(self, fetch: Callable[[], str]) -> None:
+        self.completed = threading.Event()
+        self._result: str | None = None
+        self._error: Exception | None = None
+        threading.Thread(
+            target=self._run,
+            args=(fetch,),
+            daemon=True,
+            name="bitwarden-totp",
+        ).start()
+
+    def _run(self, fetch: Callable[[], str]) -> None:
+        try:
+            self._result = fetch()
+        except Exception as error:
+            self._error = error
+        finally:
+            self.completed.set()
+
+    def result(self) -> str:
+        """Wait for the fetch and return its code, re-raising any failure."""
+        self.completed.wait()
+        error = self._error
+        if error is not None:
+            raise error
+        return cast(str, self._result)
 
 
 class FillService(Protocol):
@@ -149,14 +186,12 @@ def _fill_matches(
         # through the official CLI. Start that request in the background so
         # actions before the TOTP action are not delayed by it; later actions
         # wait until the TOTP action has its code.
-        totp_executor: ThreadPoolExecutor | None = None
-        totp_fetch: Future[str] | None = None
+        totp_fetch: _BackgroundTotpFetch | None = None
         totp_provider: TotpProvider | None = None
         if has_totp and any(action is Action.TOTP for action in group.actions):
-            totp_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="bitwarden-totp"
+            totp_fetch = _BackgroundTotpFetch(
+                partial(service.get_totp, app_id, summary.id)
             )
-            totp_fetch = totp_executor.submit(service.get_totp, app_id, summary.id)
             totp_provider = totp_fetch.result
         try:
             input_operations += execute_fill_actions(
@@ -169,8 +204,6 @@ def _fill_matches(
             selected_items += 1
         finally:
             del credentials
-            if totp_executor is not None:
-                totp_executor.shutdown(wait=False, cancel_futures=True)
 
     result = FillResult(
         matched_items=matched_items,

@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from bitwarden_autofiller.daemon.daemon import DaemonClient, DaemonRequestError
 from bitwarden_autofiller.vault.items import LoginCredentials, LoginSummary
 
 
 class RequestClient(Protocol):
-    def request(self, command: str, **arguments: Any) -> Any: ...
+    def request(
+        self, command: str, *, timeout: float | None = None, **arguments: Any
+    ) -> Any: ...
 
 
 class RemoteVaultService:
     """Adapt daemon requests to the same interface used by local filling."""
 
+    # Vault operations backed by sequential `bw` subprocesses (a full sync,
+    # or a CLI TOTP fallback) can outlast the interactive default.
+    _REQUEST_TIMEOUTS: ClassVar[dict[str, float]] = {"sync": 90.0, "get_totp": 40.0}
+
     def __init__(self, client: RequestClient | DaemonClient) -> None:
         self._client = client
 
+    def _request(self, command: str, **arguments: Any) -> Any:
+        return self._client.request(
+            command, timeout=self._REQUEST_TIMEOUTS.get(command), **arguments
+        )
+
     def list_matches(self, app_id: str) -> tuple[LoginSummary, ...]:
-        response = self._client.request("list_matches", app_id=app_id)
+        response = self._request("list_matches", app_id=app_id)
         if not isinstance(response, list):
             raise DaemonRequestError("Daemon returned an invalid match list")
 
@@ -62,7 +73,7 @@ class RemoteVaultService:
         # The daemon validates mappings against its own current vault state.
         # Do not trust client-provided summaries as an authorization shortcut.
         del verified_summary
-        response = self._client.request("get_login", app_id=app_id, item_id=item_id)
+        response = self._request("get_login", app_id=app_id, item_id=item_id)
         if not isinstance(response, dict):
             raise DaemonRequestError("Daemon returned an invalid login record")
         if response.get("id") != item_id:
@@ -76,13 +87,13 @@ class RemoteVaultService:
         )
 
     def get_totp(self, app_id: str, item_id: str) -> str:
-        response = self._client.request("get_totp", app_id=app_id, item_id=item_id)
+        response = self._request("get_totp", app_id=app_id, item_id=item_id)
         if not isinstance(response, str):
             raise DaemonRequestError("Daemon returned no TOTP for the selected login")
         return response
 
     def sync(self) -> None:
-        self._client.request("sync")
+        self._request("sync")
 
     def close(self) -> None:
         """Drop no local vault state; credentials stay on the daemon host."""

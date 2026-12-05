@@ -72,6 +72,9 @@ class AutofillDaemon:
 
             def get_request(self) -> tuple[socket.socket, Any]:
                 connection, address = super().get_request()
+                # Bound the TLS handshake too: an unauthenticated peer must not
+                # hold a handler thread and socket open indefinitely.
+                connection.settimeout(15)
                 if daemon._tls_context is None:
                     return connection, address
                 try:
@@ -119,7 +122,6 @@ class AutofillDaemon:
         self.shutdown()
 
     def _handle_connection(self, connection: socket.socket) -> None:
-        connection.settimeout(15)
         should_stop = False
         try:
             request = receive_json(connection)
@@ -192,8 +194,19 @@ class DaemonClient:
             else None
         )
 
-    def request(self, command: str, **arguments: Any) -> Any:
-        """Make one bounded command request and return its result."""
+    def request(
+        self,
+        command: str,
+        *,
+        timeout: float | None = None,
+        **arguments: Any,
+    ) -> Any:
+        """Make one bounded command request and return its result.
+
+        ``timeout`` overrides the client default for one request, which lets
+        long-running vault operations exceed the interactive default.
+        """
+        effective_timeout = self.timeout if timeout is None else timeout
         request = {
             "version": PROTOCOL_VERSION,
             "token": self.auth_token,
@@ -202,9 +215,9 @@ class DaemonClient:
         }
         try:
             with socket.create_connection(
-                (self.host, self.port), timeout=self.timeout
+                (self.host, self.port), timeout=effective_timeout
             ) as connection:
-                connection.settimeout(self.timeout)
+                connection.settimeout(effective_timeout)
                 if self._tls_context is not None:
                     connection = self._tls_context.wrap_socket(
                         connection, server_hostname=self.host

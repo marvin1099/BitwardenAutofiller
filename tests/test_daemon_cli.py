@@ -73,7 +73,9 @@ def test_daemon_stop_sends_authenticated_close_request(
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             calls.append(("client", (args, kwargs)))
 
-        def request(self, command: str) -> bool:
+        def request(
+            self, command: str, *, timeout: float | None = None, **_arguments: Any
+        ) -> bool:
             calls.append(("request", command))
             return True
 
