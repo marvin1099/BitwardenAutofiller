@@ -9,7 +9,7 @@ import shlex
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 PASSWORD_ENVIRONMENT_VARIABLE = "BW_AUTOFILLER_MASTER_PASSWORD"
 _LOGGER = logging.getLogger(__name__)
@@ -63,7 +63,7 @@ class BitwardenCLI:
             password=password,
             clear_session=True,
         )
-        return _session_key(response)
+        return _session_key(cast(dict[str, Any], response))
 
     def unlock(self, password: str) -> str:
         """Unlock the existing account without exposing its password in argv."""
@@ -72,7 +72,7 @@ class BitwardenCLI:
             password=password,
             clear_session=True,
         )
-        return _session_key(response)
+        return _session_key(cast(dict[str, Any], response))
 
     def command(
         self,
@@ -83,7 +83,22 @@ class BitwardenCLI:
         """Execute a non-interactive CLI command using ``BW_SESSION``."""
         if not arguments:
             raise ValueError("Bitwarden CLI command cannot be empty")
-        return self._invoke(list(arguments), session_key=session_key)
+        return cast(
+            dict[str, Any], self._invoke(list(arguments), session_key=session_key)
+        )
+
+    def raw_command(
+        self,
+        arguments: Sequence[str],
+        *,
+        session_key: str | None = None,
+    ) -> str:
+        """Execute a CLI command whose output is plain text, not JSON."""
+        if not arguments:
+            raise ValueError("Bitwarden CLI command cannot be empty")
+        return cast(
+            str, self._invoke(list(arguments), session_key=session_key, as_json=False)
+        )
 
     def _invoke(
         self,
@@ -92,11 +107,12 @@ class BitwardenCLI:
         password: str | None = None,
         session_key: str | None = None,
         clear_session: bool = False,
-    ) -> dict[str, Any]:
+        as_json: bool = True,
+    ) -> dict[str, Any] | str:
         argv = [*self.executable, *arguments]
         operation = _safe_operation(arguments)
         _LOGGER.debug("Executing Bitwarden CLI operation %s", operation)
-        if "--response" not in argv:
+        if as_json and "--response" not in argv:
             argv.append("--response")
 
         environment = os.environ.copy()
@@ -142,6 +158,15 @@ class BitwardenCLI:
             raise BitwardenCLIError(
                 "Bitwarden CLI command failed; inspect `bw` directly for details"
             )
+        if not as_json:
+            text = result.stdout.strip()
+            if not text:
+                _LOGGER.warning(
+                    "Bitwarden CLI operation %s returned no output", operation
+                )
+                raise BitwardenCLIError("Bitwarden CLI returned no output")
+            _LOGGER.debug("Bitwarden CLI operation %s completed", operation)
+            return text
         try:
             response = json.loads(result.stdout)
         except json.JSONDecodeError as error:

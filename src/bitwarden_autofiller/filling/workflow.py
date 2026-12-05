@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
 from bitwarden_autofiller.filling.actions import Action, group_account_actions
-from bitwarden_autofiller.filling.execution import InputAdapter, execute_fill_actions
+from bitwarden_autofiller.filling.execution import (
+    InputAdapter,
+    TotpProvider,
+    execute_fill_actions,
+)
 from bitwarden_autofiller.vault.items import (
     LoginCredentials,
     LoginSummary,
@@ -135,25 +140,37 @@ def _fill_matches(
             else LoginCredentials(summary.id, username=summary.username)
         )
 
-        def get_totp(item_id: str = summary.id) -> str:
-            return service.get_totp(app_id, item_id)
-
         has_totp = (
             bool(credentials.totp and credentials.totp.strip())
             if needs_password
             else summary.has_totp is not False
         )
+        # The service resolves unknown TOTP protocols (for example Steam)
+        # through the official CLI. Start that request in the background so
+        # actions before the TOTP action are not delayed by it; later actions
+        # wait until the TOTP action has its code.
+        totp_executor: ThreadPoolExecutor | None = None
+        totp_fetch: Future[str] | None = None
+        totp_provider: TotpProvider | None = None
+        if has_totp and any(action is Action.TOTP for action in group.actions):
+            totp_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="bitwarden-totp"
+            )
+            totp_fetch = totp_executor.submit(service.get_totp, app_id, summary.id)
+            totp_provider = totp_fetch.result
         try:
             input_operations += execute_fill_actions(
                 credentials,
                 group.actions,
                 input_adapter,
-                totp_provider=get_totp if has_totp else None,
+                totp_provider=totp_provider,
                 before_input=before_input,
             )
             selected_items += 1
         finally:
             del credentials
+            if totp_executor is not None:
+                totp_executor.shutdown(wait=False, cancel_futures=True)
 
     result = FillResult(
         matched_items=matched_items,

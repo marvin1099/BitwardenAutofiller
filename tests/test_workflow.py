@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from bitwarden_autofiller.filling.actions import parse_action_sequence
@@ -245,6 +247,74 @@ def test_workflow_fetches_totp_when_configured_on_the_selected_login() -> None:
         ("totp", "first"),
     ]
     assert input_adapter.operations[-1] == ("copy", "123456")
+
+
+def test_totp_fetch_starts_in_background_and_delays_only_later_actions() -> None:
+    service = FakeService()
+    service.login_totp = "otpauth://totp/example"
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+
+    def slow_get_totp(app_id: str, item_id: str) -> str:
+        assert (app_id, item_id) == ("app", "first")
+        fetch_started.set()
+        assert release_fetch.wait(timeout=5)
+        return "654321"
+
+    service.get_totp = slow_get_totp  # type: ignore[method-assign]
+
+    class GatedInput(FakeInput):
+        def __init__(self) -> None:
+            super().__init__()
+            self.typed = False
+
+        def type_text(self, text: str) -> None:
+            if not self.typed:
+                # The fetch must have been started before the first input.
+                assert fetch_started.wait(timeout=5)
+                self.typed = True
+            super().type_text(text)
+
+        def press_key(self, key: str) -> None:
+            super().press_key(key)
+            if key == "Return":
+                release_fetch.set()
+
+    input_adapter = GatedInput()
+
+    result = fill_for_app(
+        service,
+        "app",
+        parse_action_sequence("14724635"),
+        input_adapter,
+    )
+
+    assert result.selected_items == 1
+    assert result.input_operations == 5
+    assert input_adapter.operations == [
+        ("type", "user-first"),
+        ("key", "Tab"),
+        ("type", "password-first"),
+        ("key", "Return"),
+        ("copy", "654321"),
+    ]
+
+
+def test_totp_fetch_failure_propagates_from_the_totp_action() -> None:
+    service = FakeService()
+    service.login_totp = "otpauth://totp/example"
+
+    def failing_get_totp(app_id: str, item_id: str) -> str:
+        del app_id, item_id
+        raise ValueError("totp fetch failed")
+
+    service.get_totp = failing_get_totp  # type: ignore[method-assign]
+    input_adapter = FakeInput()
+
+    with pytest.raises(ValueError, match="totp fetch failed"):
+        fill_for_app(service, "app", parse_action_sequence("14365"), input_adapter)
+
+    assert input_adapter.operations == [("type", "alice")]
 
 
 def test_workflow_skips_totp_only_profile_when_summary_says_it_is_missing() -> None:

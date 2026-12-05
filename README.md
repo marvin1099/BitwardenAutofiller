@@ -161,6 +161,12 @@ like `CA14724635`. Configure a different sequence with `--actions` or in the
 GUI. An account navigation code separates action groups; following actions
 apply to the selected match.
 
+TOTP codes are generated locally from the cached seed. If the seed uses a
+format the local generator does not support (for example a Steam TOTP URI),
+the current code is requested from `bw get totp` instead. When a fill sequence
+reaches the TOTP action, that request starts in the background while earlier
+actions run; actions after the TOTP action wait until the code is available.
+
 ## Optional daemon mode
 
 The authenticated daemon keeps a Bitwarden session on one host and accepts

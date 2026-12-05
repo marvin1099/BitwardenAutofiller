@@ -26,6 +26,8 @@ class BitwardenCommandClient(Protocol):
 
     def command(self, arguments: list[str], *, session_key: str) -> dict[str, Any]: ...
 
+    def raw_command(self, arguments: list[str], *, session_key: str) -> str: ...
+
 
 class ItemNotMatchedError(LookupError):
     """The requested login is not in the current app mapping."""
@@ -106,11 +108,30 @@ class VaultService:
             return credentials
 
     def get_totp(self, app_id: str, item_id: str) -> str:
-        """Generate the selected login's current TOTP from its cached seed."""
+        """Generate the selected login's current TOTP from its cached seed.
+
+        Seeds the local generator cannot handle, such as Steam TOTP, fall
+        back to the official CLI's ``get totp`` command.
+        """
         credentials = self.get_login(app_id, item_id)
-        if not credentials.totp:
+        seed = credentials.totp
+        if not seed:
             return ""
-        return generate_totp(credentials.totp)
+        try:
+            return generate_totp(seed)
+        except ValueError as error:
+            return self._totp_from_cli(item_id, error)
+
+    def _totp_from_cli(self, item_id: str, reason: ValueError) -> str:
+        session_key = self._require_session()
+        # generate_totp error messages never contain the seed itself.
+        _LOGGER.info(
+            "Local TOTP generation unavailable (%s); requesting the current "
+            "code from the Bitwarden CLI",
+            reason,
+        )
+        code = self._cli.raw_command(["get", "totp", item_id], session_key=session_key)
+        return code.strip()
 
     def sync(self) -> None:
         """Synchronize Bitwarden and atomically refresh the in-memory snapshot."""

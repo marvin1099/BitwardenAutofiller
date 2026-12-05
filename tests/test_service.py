@@ -48,6 +48,12 @@ class FakeBitwardenCLI:
             return {"success": True}
         raise AssertionError(f"Unexpected CLI call: {arguments!r}")
 
+    def raw_command(self, arguments: list[str], *, session_key: str) -> str:
+        self.calls.append((arguments, session_key))
+        if arguments == ["get", "totp", "steam-login"]:
+            return "987654\n"
+        raise AssertionError(f"Unexpected CLI call: {arguments!r}")
+
 
 def test_listing_uses_safe_summaries_and_encrypted_credential_cache() -> None:
     cli = FakeBitwardenCLI()
@@ -182,6 +188,45 @@ def test_totp_lookup_returns_empty_when_none_is_configured() -> None:
 
     assert service.get_totp("steam", "steam-login") == ""
     assert cli.calls == []
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        "steam://sensitive-steam-seed",
+        "otpauth://hotp/example?secret=JBSWY3DPEHPK3PXP",
+        "invalid-secret-000",
+    ],
+)
+def test_totp_with_unsupported_format_requests_the_code_from_the_cli(
+    seed: str,
+) -> None:
+    cli = FakeBitwardenCLI()
+    cli.items[0]["login"]["totp"] = seed
+    service = VaultService(cli, "session-key-for-tests")
+    service.sync()
+    cli.calls.clear()
+
+    assert service.get_totp("steam", "steam-login") == "987654"
+
+    assert [arguments for arguments, _ in cli.calls] == [["get", "totp", "steam-login"]]
+    assert [session_key for _, session_key in cli.calls] == ["session-key-for-tests"]
+
+
+def test_totp_fallback_logs_the_reason_without_seed_or_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cli = FakeBitwardenCLI()
+    cli.items[0]["login"]["totp"] = "steam://sensitive-steam-seed"
+    service = VaultService(cli, "session-key-for-tests")
+    service.sync()
+
+    with caplog.at_level("DEBUG", logger="bitwarden_autofiller"):
+        assert service.get_totp("steam", "steam-login") == "987654"
+
+    assert "requesting the current code" in caplog.text
+    assert "sensitive-steam-seed" not in caplog.text
+    assert "987654" not in caplog.text
 
 
 def test_service_requires_a_successful_sync_before_lookups() -> None:

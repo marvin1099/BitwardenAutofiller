@@ -138,6 +138,61 @@ def test_cli_errors_do_not_echo_subprocess_output_or_secrets(
     assert "sensitive-looking" not in caplog.text
 
 
+def test_raw_command_returns_plain_text_without_the_response_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = tmp_path / "fake_bw_raw.py"
+    log_path = tmp_path / "invocation.json"
+    executable.write_text(
+        "import json, os, sys\n"
+        "with open(os.environ['BW_TEST_LOG'], 'w') as log:\n"
+        "    json.dump({'argv': sys.argv[1:], 'session': "
+        "os.environ.get('BW_SESSION')}, log)\n"
+        "print('123456')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BW_TEST_LOG", str(log_path))
+    client = BitwardenCLI([sys.executable, str(executable)])
+
+    assert (
+        client.raw_command(["get", "totp", "item"], session_key="raw-session")
+        == "123456"
+    )
+
+    recorded = json.loads(log_path.read_text(encoding="utf-8"))
+    assert "--response" not in recorded["argv"]
+    assert recorded["session"] == "raw-session"
+
+
+def test_raw_command_errors_do_not_echo_subprocess_output(
+    fake_bw: tuple[list[str], Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, log_path, _ = fake_bw
+    monkeypatch.setenv("BW_TEST_LOG", str(log_path))
+    monkeypatch.setenv("BW_TEST_FAIL", "1")
+
+    with pytest.raises(BitwardenCLIError) as raised:
+        BitwardenCLI(command).raw_command(["get", "totp", "item"])
+
+    assert "sensitive-looking" not in str(raised.value)
+
+
+def test_raw_command_rejects_empty_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = tmp_path / "fake_bw_empty.py"
+    executable.write_text("import sys\n", encoding="utf-8")
+    monkeypatch.setenv("BW_TEST_LOG", str(tmp_path / "unused.json"))
+
+    with pytest.raises(BitwardenCLIError, match="returned no output"):
+        BitwardenCLI([sys.executable, str(executable)]).raw_command(
+            ["get", "totp", "item"]
+        )
+
+
 def test_cli_debug_logs_omit_email_and_master_password(
     fake_bw: tuple[list[str], Path, Path],
     monkeypatch: pytest.MonkeyPatch,
