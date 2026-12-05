@@ -56,6 +56,7 @@ jobs:
           python-version: "3.13"
       - name: Build console archives
         run: |
+          mkdir -p dist
           uv run --with shiv --with pip shiv --compressed \
             -c bitwarden-autofiller \
             -e bitwarden_autofiller.cli:main \
