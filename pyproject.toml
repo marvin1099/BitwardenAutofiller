@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bitwarden-autofiller"
-version = "0.6.0"
+version = "1.0.0"
 description = "Securely autofill Bitwarden logins into desktop applications"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
